@@ -233,9 +233,15 @@ pub async fn chat(
             selected_aliases.join(", ")
         ));
     }
-    const VM_CLI_BASELINE: &str = "VM CLI: sh, cat, wget, curl, git, rg, tar, zip, unzip, python3, node, npm, jq. Use command -v.\n";
+    const VM_CLI_BASELINE: &str =
+        "VM CLI: sh, cat, wget, curl, git, rg, tar, zip, unzip, python3, node, npm, jq.\n";
     const _: () = assert!(VM_CLI_BASELINE.len() <= 100);
-    let vm_cli_prompt = if config.vm_tools { VM_CLI_BASELINE } else { "" };
+    const VM_SHELL_GUIDANCE: &str = "Use /bin/sh -c for shell built-ins and pipelines. Pass the executable and arguments separately.\n";
+    let vm_cli_prompt = if config.vm_tools {
+        format!("{VM_CLI_BASELINE}{VM_SHELL_GUIDANCE}")
+    } else {
+        String::new()
+    };
     let system_prompt = format!(
         "You are {ASSISTANT_NAME}, a personal assistant. If asked your name, answer {ASSISTANT_NAME}. \
              Load a relevant skill before using its CLI. \

@@ -1043,7 +1043,7 @@ impl<'a> ToolSet<'a> {
     pub fn definitions(&self, active_mcp_tools: &BTreeSet<String>) -> Vec<Value> {
         let mut tools = vec![function(
             "terminal",
-            "Run an installed executable in the user's configured workspace after desktop approval. Pass CLI arguments separately. For shell pipelines, explicitly request a shell executable and pass its script as an argument.",
+            r#"Run an installed executable in the user's configured workspace after desktop approval. Set command to the executable only and pass each argument in args. For shell built-ins and pipelines, use /bin/sh -c. For example: {"command":"/bin/sh","args":["-c","command -v chromium"]}."#,
             json!({
                 "type":"object","properties":{"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},
                 "required":["command","args"],"additionalProperties":false

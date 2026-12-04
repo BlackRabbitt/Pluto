@@ -233,6 +233,9 @@ pub async fn chat(
             selected_aliases.join(", ")
         ));
     }
+    const VM_CLI_BASELINE: &str = "VM CLI: sh, cat, wget, curl, git, rg, tar, zip, unzip, python3, node, npm, jq. Use command -v.\n";
+    const _: () = assert!(VM_CLI_BASELINE.len() <= 100);
+    let vm_cli_prompt = if config.vm_tools { VM_CLI_BASELINE } else { "" };
     let system_prompt = format!(
         "You are {ASSISTANT_NAME}, a personal assistant. If asked your name, answer {ASSISTANT_NAME}. \
              Load a relevant skill before using its CLI. \
@@ -241,7 +244,7 @@ pub async fn chat(
              The client handles approval for external actions. If approval is denied, do not retry. \
              When asked to continue a partial answer, use its handoff to resume the unfinished work. Verify uncertain effects before retrying actions. \
              Once you have enough information to answer, reply without requesting more tools.\n\n\
-             {selection_prompt}\nAvailable skills (name — description):\n{catalog}"
+             {vm_cli_prompt}{selection_prompt}\nAvailable skills (name — description):\n{catalog}"
     );
     let system_timezone = local_timezone();
     let mut messages = vec![json!({"role": "system", "content": ""})];

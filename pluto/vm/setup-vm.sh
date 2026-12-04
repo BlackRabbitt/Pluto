@@ -1,7 +1,14 @@
 #!/bin/sh
 set -eu
 
-apk add --no-progress sudo ca-certificates zip unzip tzdata
+if ! command -v apk >/dev/null 2>&1; then
+    printf '%s\n' 'Pluto setup requires an Alpine Linux guest with apk.' \
+        'If this Lima instance uses another distribution, create a Pluto VM with a new name (Desktop → New VM or pluto/vm/vm create NAME).' \
+        'Use the new instance name for future installs and updates.' >&2
+    exit 1
+fi
+
+apk add --no-progress sudo ca-certificates zip unzip tzdata git curl ripgrep python3 nodejs npm jq
 id pluto-api >/dev/null 2>&1 || adduser -D -H -s /sbin/nologin -h /var/lib/pluto pluto-api
 id pluto-tool >/dev/null 2>&1 || adduser -D -H -s /sbin/nologin -h /var/lib/pluto-workspace pluto-tool
 
@@ -26,6 +33,9 @@ if [ -x /etc/init.d/pluto-machine ]; then
 fi
 if [ -x /etc/init.d/pluto ]; then
     rc-service -s pluto stop
+fi
+if [ ! -e /etc/conf.d/pluto ] && [ ! -L /etc/conf.d/pluto ]; then
+    install -m 0600 -o root -g root /dev/null /etc/conf.d/pluto
 fi
 # Replace only the old installer-managed grant so upgrades preserve other rules.
 for policy in /etc/sudoers.d/pluto /etc/sudoers.d/pluto-machine; do

@@ -199,17 +199,14 @@ For commands you run yourself, export variables in this shell. To load them in f
 
 ### Hosted models and remote MCP
 
-Inside the VM, open a root shell with `sudo -n sh`. Use the editor to add or update exports in the Pluto service configuration.
+From the repository root on your Mac, replace `plutoVM` with the running instance name shown under **Settings → Connection**. Finish any active Pluto turn before updating a variable. This example assumes the key is already set in your Mac shell.
 
 ```sh
-umask 077
-touch /etc/conf.d/pluto
-chown root:root /etc/conf.d/pluto
-chmod 600 /etc/conf.d/pluto
-vi /etc/conf.d/pluto
+export PLUTO_INSTANCE=plutoVM
+printf '%s' "$MODEL_API_KEY" | pluto/vm/vm set-env MODEL_API_KEY
 ```
 
-In the editor, add an export such as `export MODEL_API_KEY='your-key-here'`. Save it, finish any active Pluto turn, then run `rc-service pluto restart` in the root shell. Type `exit` to return to the guest user.
+`set-env` reads a nonempty, single-line value from standard input, saves the export, and restarts the Pluto service. Run the same command with a new value to rotate the key. If the file already has a hand-written export for that variable, the managed export takes precedence.
 
 In the model profile, set **Token environment variable** to `MODEL_API_KEY` (the `token_env` field in TOML). In a remote HTTP MCP profile, set **Bearer token environment variable** to the name you exported for that server. Several profiles in the same VM can reference the same variable.
 
@@ -304,11 +301,12 @@ pluto/vm/vm build target/vm/pluto &&
 
 Run only the build command if you just need the binary. To update an existing runtime VM with the setup command, use the same Lima home and instance name. Set `PLUTO_BUILDER` to choose the separate build VM.
 
-## Run and move files
+## Run and manage a VM
 
 | Task | Command from the repository root |
 | --- | --- |
 | Start for file transfers or model forwarding | `pluto/vm/vm start` |
+| Set or update a [service environment variable](#hosted-models-and-remote-mcp) | `pluto/vm/vm set-env NAME < VALUE_FILE` |
 | Import a file as `sales.csv` in the VM | `pluto/vm/vm import sales.csv sales.csv` |
 | Export a report Pluto wrote | `pluto/vm/vm export report.csv > report.csv` |
 | Upload a whole folder to the VM workspace | `pluto/vm/vm import --folder HOST_FOLDER WORKSPACE_PATH` |
@@ -331,6 +329,8 @@ pluto/vm/vm create plutoVM --cpus=4 --memory=2 --disk=16
 ```
 
 Both flows refuse an existing name. Each new instance gets its own disk, chat history, and model settings.
+
+The install and setup commands reuse the Lima instance selected by `PLUTO_INSTANCE` (default `pluto`). If that name belongs to an Ubuntu or other non-Alpine guest, create a new Pluto VM with an unused name and select it in Desktop. Use that name in `PLUTO_INSTANCE` for subsequent Terminal installs and updates.
 
 To rename the existing `pluto` instance and keep its disk, finish any active turn and run these commands from the repository root.
 
@@ -372,7 +372,7 @@ Keep `PLUTO_LIMA_HOME` the same to use the existing storage location. Set `PLUTO
 | `/var/lib/pluto/service.log` | OpenRC service errors. |
 | `/usr/local/bin/pluto` | Installed Linux application binary. |
 | `/etc/init.d/pluto` | OpenRC startup script. |
-| `/etc/conf.d/pluto` | Root-managed service environment, including API keys you configure there. |
+| `/etc/conf.d/pluto` | Service environment file. VM setup creates it with root ownership and mode `0600`. Update variables with [`vm set-env`](#hosted-models-and-remote-mcp). |
 | `/run/pluto/api.sock` | Private Unix socket Pluto Desktop and `vm api` reach over SSH. |
 
 For startup problems, run `rc-service pluto status` as root inside the VM. For turn problems, check the diagnostics log.
@@ -435,7 +435,7 @@ unzip -l "$HOME/Downloads/my-project.zip"
 unzip -n "$HOME/Downloads/my-project.zip" -d "$HOME/Downloads"
 ```
 
-For an existing ZIP file, use the [single-file commands](#run-and-move-files). For a folder outside the Pluto workspace that your Lima guest login can read, stream its ZIP from a guest shell.
+For an existing ZIP file, use the [single-file commands](#run-and-manage-a-vm). For a folder outside the Pluto workspace that your Lima guest login can read, stream its ZIP from a guest shell.
 
 ```sh
 export LIMA_HOME="${PLUTO_LIMA_HOME:-$HOME/.pluto-lima}"

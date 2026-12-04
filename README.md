@@ -42,7 +42,7 @@ Both installers use the current checkout. The first restarts the Pluto service i
 | Set up or operate the Linux guest | [Pluto VM guide](pluto/vm/README.md) |
 | See how Desktop, the VM, and Autopilot fit together | [Pluto VM architecture](docs/architecture.md) |
 | Save, start, monitor, or schedule a background job | [VM background jobs](pluto/vm/README.md#background-jobs) |
-| Transfer files or folders between your Mac and a VM | [VM import and export](pluto/vm/README.md#run-and-move-files) |
+| Transfer files or folders between your Mac and a VM | [VM import and export](pluto/vm/README.md#run-and-manage-a-vm) |
 | Open a VM shell or set environment variables for models and tools | [VM environment variables](pluto/vm/README.md#environment-variables-in-pluto-vm) |
 | Find source files, symbols, and focused tests | [Development guide](DEVELOPMENT.md) |
 | Understand the sandbox design and benchmarks | [Sandboxing research](research/SANDBOXING.md) |

@@ -30,6 +30,7 @@ Usage: pluto/vm/vm install [--latest]
        pluto/vm/vm setup PATH_TO_ALPINE_ARM64_PLUTO
        pluto/vm/vm start | stop | status | api
        pluto/vm/vm configure TOOLS_TOML
+       pluto/vm/vm set-env NAME < VALUE_FILE
        pluto/vm/vm list-files [WORKSPACE_PATH]
        pluto/vm/vm import HOST_FILE WORKSPACE_NAME
        pluto/vm/vm import --path HOST_FILE WORKSPACE_PATH
@@ -354,6 +355,50 @@ case "${1:-}" in
             cat > "$tmp"
             mv -fT -- "$tmp" /var/lib/pluto/tools.toml
         ' < "$2"
+        ;;
+    set-env)
+        [ "$#" -eq 2 ] || usage
+        case "$2" in
+            ''|[0-9]*|*[!a-zA-Z0-9_]*) echo 'Use a valid environment variable name.' >&2; exit 2 ;;
+        esac
+        # shellcheck disable=SC2016
+        as_user root sh -ec '
+            value=$(cat)
+            case "$value" in
+                ""|*"
+"*) echo "Provide a nonempty, single-line value on standard input." >&2; exit 2 ;;
+            esac
+            umask 077
+            config=/etc/conf.d/pluto
+            lock=/etc/conf.d/.pluto-env.lock
+            if ! mkdir "$lock"; then
+                echo "Could not lock the Pluto environment file." >&2
+                exit 1
+            fi
+            trap '\''rmdir "$lock"'\'' EXIT
+            tmp=$(mktemp "$lock/config.XXXXXX")
+            trap '\''rm -f -- "$tmp"; rmdir "$lock"'\'' EXIT
+            prefix="export $1="
+            marker=" # pluto set-env"
+            if [ -f "$config" ]; then
+                awk -v prefix="$prefix" -v marker="$marker" '\''
+                    index($0, prefix) != 1 ||
+                        substr($0, length($0) - length(marker) + 1) != marker
+                '\'' "$config" > "$tmp"
+            fi
+            quote=$(printf "\\047")
+            {
+                printf "%s%s" "$prefix" "$quote"
+                while [ "${value#*"$quote"}" != "$value" ]; do
+                    printf "%s%s%s%s%s" "${value%%"$quote"*}" "$quote" "\\" "$quote" "$quote"
+                    value=${value#*"$quote"}
+                done
+                printf "%s%s%s\n" "$value" "$quote" "$marker"
+            } >> "$tmp"
+            sh -n "$tmp"
+            mv -fT -- "$tmp" "$config"
+            rc-service pluto restart
+        ' sh "$2"
         ;;
     list-files)
         [ "$#" -le 2 ] || usage

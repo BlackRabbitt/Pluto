@@ -32,7 +32,6 @@ use tokio::{
 };
 
 const MAX_REQUEST_BYTES: u64 = 256 * 1024;
-const TURN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub(crate) const VM_WORKSPACE: &str = "/var/lib/pluto-workspace";
 const GOAL_WORKERS: usize = 2;
 
@@ -228,9 +227,7 @@ impl Service {
                     let result = tokio::select! {
                         biased;
                         _ = &mut cancelled => Err(anyhow::anyhow!("Goal run cancelled")),
-                        result = timeout(TURN_TIMEOUT, self.run_goal(&job)) => result
-                            .context("The goal turn exceeded 15 minutes")
-                            .and_then(|result| result),
+                        result = self.run_goal(&job) => result,
                     };
                     if let Err(error) = self.jobs.finish(job, result) {
                         eprintln!("Could not save the goal run outcome: {error:#}");
@@ -658,9 +655,8 @@ impl Service {
         )
         .await?;
         let trace = Trace::new(Some(self.log.clone()), ChatStore::chat_id(&path));
-        let answer = timeout(
-            TURN_TIMEOUT,
-            self.run_turn(
+        let answer = self
+            .run_turn(
                 config,
                 messages,
                 selection.unwrap_or_default(),
@@ -669,10 +665,8 @@ impl Service {
                 &trace,
                 input,
                 output,
-            ),
-        )
-        .await
-        .context("The chat turn exceeded 15 minutes")?;
+            )
+            .await;
         trace.record(
             "turn_finished",
             || serde_json::json!({"reply_returned": answer.is_ok()}),

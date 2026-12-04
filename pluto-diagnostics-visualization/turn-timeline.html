@@ -1,0 +1,83 @@
+<section id="pluto-turn-timeline">
+  <h1>Pluto run timeline</h1>
+  <div class="viz-row">
+    <span>10 turns</span><span>122 model requests</span><span>116 tool calls</span>
+  </div>
+  <div class="viz-row" aria-label="Legend">
+    <span><i class="swatch model"></i> Model requests</span>
+    <span><i class="swatch tool"></i> Tool execution</span>
+    <span><i class="swatch other"></i> Other turn time</span>
+  </div>
+  <label class="form-label" for="pluto-turn-select">Inspect turn</label>
+  <select id="pluto-turn-select" class="form-select"></select>
+  <div class="rows" aria-label="Turn duration bars"></div>
+  <p class="details" aria-live="polite"></p>
+</section>
+<style>
+  #pluto-turn-timeline { display:grid; gap:calc(var(--font-size-base) * .55); }
+  #pluto-turn-timeline .rows { display:grid; gap:calc(var(--font-size-base) * .35); }
+  #pluto-turn-timeline .row { display:grid; grid-template-columns:4.5em minmax(0,1fr) 4.5em; align-items:center; gap:calc(var(--font-size-base) * .5); }
+  #pluto-turn-timeline .track { display:flex; background:var(--muted); height:calc(var(--font-size-base) * .7); }
+  #pluto-turn-timeline .swatch { display:inline-block; width:.65em; height:.65em; }
+  #pluto-turn-timeline .model { background:var(--viz-series-1, var(--blue)); }
+  #pluto-turn-timeline .tool { background:var(--viz-series-2, var(--orange)); }
+  #pluto-turn-timeline .other { background:var(--muted-foreground); }
+  #pluto-turn-timeline .selected { color:var(--primary); font-weight:500; }
+  #pluto-turn-timeline .elapsed { text-align:right; }
+  #pluto-turn-timeline .form-select { width:min(100%, 18em); }
+</style>
+<script>
+(() => {
+  const root = document.getElementById("pluto-turn-timeline");
+  const select = root.querySelector("select");
+  const rows = root.querySelector(".rows");
+  const details = root.querySelector(".details");
+  const turns = [
+    [29.5, 28.796, .019, 3, 2, 0, 10887, ""],
+    [106.6, 105.879, .094, 7, 6, 1, 42790, ""],
+    [30, 29.348, .010, 2, 1, 0, 23758, ""],
+    [171.5, 170.750, .046, 8, 6, 0, 11825, "Loaded skill-creator. A 502 triggered a fallback from fusion to auto."],
+    [304.0, 302.486, .893, 31, 30, 2, 131591, "Longest turn and highest reported input-token count."],
+    [63.4, 62.657, .086, 7, 6, 0, 53177, ""],
+    [92.7, 92.014, .093, 9, 8, 1, 54577, ""],
+    [161.6, 160.743, .203, 18, 19, 3, 95556, ""],
+    [42, 41.054, .308, 11, 10, 1, 54652, "Matched two MCP tools in search. The HyperFrames skill lookup failed."],
+    [240.8, 154.416, 85.760, 26, 28, 2, 121741, "HyperFrames skill lookup failed again. One terminal call errored after 30 seconds. A later call returned, and Pluto sent a final reply."]
+  ];
+  const scale = 305;
+  for (const [index, turn] of turns.entries()) {
+    const [elapsed, model, tool] = turn;
+    const label = `Turn ${index + 1}`;
+    select.add(new Option(label, index));
+    const row = document.createElement("div");
+    row.className = "row";
+    const name = document.createElement("span");
+    name.textContent = label;
+    const track = document.createElement("div");
+    track.className = "track";
+    track.setAttribute("role", "img");
+    track.setAttribute("aria-label", `${model.toFixed(1)} seconds model, ${tool.toFixed(1)} seconds tools`);
+    const other = Math.max(0, elapsed - model - tool);
+    for (const [style, duration] of [["model", model], ["tool", tool], ["other", other]]) {
+      const bar = document.createElement("span");
+      bar.className = style;
+      bar.style.width = `${duration / scale * 100}%`;
+      track.append(bar);
+    }
+    const time = document.createElement("span");
+    time.className = "elapsed tabular-nums";
+    time.textContent = `${elapsed.toFixed(1)} s`;
+    row.append(name, track, time);
+    rows.append(row);
+  }
+  const update = () => {
+    const index = Number(select.value);
+    const [, model, tool, requests, calls, errors, peak, note] = turns[index];
+    for (const [i, row] of Array.from(rows.children).entries()) row.classList.toggle("selected", i === index);
+    details.textContent = `Turn ${index + 1} · ${requests} model requests (${model.toFixed(1)} s) · ${calls} tool calls (${tool.toFixed(1)} s) · ${errors} tool errors · ${peak.toLocaleString("en-US")} peak input tokens per request. ${note}`;
+  };
+  select.value = "9";
+  select.addEventListener("change", update);
+  update();
+})();
+</script>

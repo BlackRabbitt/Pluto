@@ -391,7 +391,7 @@ Pluto VM uses 2 CPUs, 512 MiB RAM, and a sparse 4 GiB disk by default. It has ou
 
 ## Copy whole folders between Mac and VM
 
-In Pluto Desktop, connect to a VM and open **Files**. Open a workspace folder to browse its contents. **Import File** and **Import Folder** copy from your Mac into the open folder. Select a file or folder and choose **Export Selected** to save it on your Mac. Folder exports are ZIPs.
+In Pluto Desktop, connect to a VM and open **Files**. Open a workspace folder to browse its contents. Choose **New Folder** to create a folder in the current location. **Import File** and **Import Folder** copy from your Mac into the open folder. Select a file or folder and choose **Export Selected** to save it on your Mac. Folder exports are ZIPs.
 
 Choose **Remove Selected** to permanently remove a file or folder from the VM workspace. The confirmation shows the VM and item path. Removing a folder also removes its contents.
 

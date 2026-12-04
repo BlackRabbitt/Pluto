@@ -32,6 +32,7 @@ Usage: pluto/vm/vm install [--latest]
        pluto/vm/vm configure TOOLS_TOML
        pluto/vm/vm set-env NAME < VALUE_FILE
        pluto/vm/vm list-files [WORKSPACE_PATH]
+       pluto/vm/vm mkdir WORKSPACE_PATH
        pluto/vm/vm import HOST_FILE WORKSPACE_NAME
        pluto/vm/vm import --path HOST_FILE WORKSPACE_PATH
        pluto/vm/vm import --folder HOST_FOLDER WORKSPACE_PATH
@@ -127,6 +128,9 @@ workspace_access() {
                     printf "f\0%s\0" "${entry#./}"
                 fi
             done
+            ;;
+        mkdir)
+            mkdir -- "$folder"
             ;;
         import-file)
             temp_file=$(mktemp .import.XXXXXX)
@@ -407,6 +411,11 @@ case "${1:-}" in
             folder_path "$2"
         fi
         workspace_access list "$workspace_path"
+        ;;
+    mkdir)
+        [ "$#" -eq 2 ] || usage
+        folder_path "$2"
+        workspace_access mkdir "$workspace_path"
         ;;
     import)
         if [ "$#" -eq 4 ] && [ "$2" = --path ]; then

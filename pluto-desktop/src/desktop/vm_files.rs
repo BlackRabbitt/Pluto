@@ -20,6 +20,7 @@ struct Entry {
 
 enum Transfer {
     Cancelled,
+    CreatedFolder,
     Imported,
     Exported(PathBuf),
     Removed,
@@ -32,6 +33,7 @@ pub(super) struct VmFiles {
     selected: Option<usize>,
     transfer: Lookup<Transfer>,
     notice: Option<String>,
+    new_folder: Option<String>,
     pending_removal: Option<(PathBuf, bool)>,
 }
 
@@ -44,6 +46,10 @@ impl VmFiles {
         {
             match result {
                 Ok(Transfer::Cancelled) => {}
+                Ok(Transfer::CreatedFolder) => {
+                    self.notice = Some("Folder created.".into());
+                    self.entries = Lookup::Idle;
+                }
                 Ok(Transfer::Imported) => {
                     self.notice = Some("Import complete.".into());
                     self.entries = Lookup::Idle;
@@ -91,6 +97,12 @@ impl VmFiles {
                 .clicked()
             {
                 self.reload(runtime, ui.ctx(), instance);
+            }
+            if ui
+                .add_enabled(can_transfer, egui::Button::new("New Folder"))
+                .clicked()
+            {
+                self.new_folder = Some(String::new());
             }
             for (label, directory) in [("Import File", false), ("Import Folder", true)] {
                 if ui
@@ -177,6 +189,33 @@ impl VmFiles {
             }
             _ => {
                 ui.spinner();
+            }
+        }
+        if let Some(name) = &mut self.new_folder {
+            let dialog = egui::Modal::new(egui::Id::new("create_vm_folder")).show(ui.ctx(), |ui| {
+                ui.heading("New Folder");
+                ui.label("Folder name");
+                ui.text_edit_singleline(name);
+                let name = name.trim();
+                let valid = !matches!(name, "" | "." | "..")
+                    && !name.contains('/')
+                    && !name.chars().any(char::is_control);
+                ui.horizontal(|ui| {
+                    let cancel = ui.button("Cancel").clicked();
+                    let create = ui.add_enabled(valid, egui::Button::new("Create")).clicked();
+                    (cancel, create)
+                })
+                .inner
+            });
+            let (cancel, create) = dialog.inner;
+            if create {
+                let path = self.folder.join(name.trim());
+                self.new_folder = None;
+                self.notice = None;
+                self.transfer
+                    .start(runtime, ui.ctx(), create_folder(instance.to_owned(), path));
+            } else if cancel || dialog.should_close() {
+                self.new_folder = None;
             }
         }
         if let Some((path, directory)) = &self.pending_removal {
@@ -374,6 +413,13 @@ async fn save_export(command: Command, destination: &Path) -> Result<()> {
     fs::rename(&staging.0, destination)
         .with_context(|| format!("Could not save {}", destination.display()))?;
     Ok(())
+}
+
+async fn create_folder(instance: String, path: PathBuf) -> Result<Transfer> {
+    let mut command = vm_helper_command(&instance)?;
+    command.arg("mkdir").arg(path);
+    vm_output(command, Stdio::null()).await?;
+    Ok(Transfer::CreatedFolder)
 }
 
 async fn remove(instance: String, path: PathBuf, directory: bool) -> Result<Transfer> {

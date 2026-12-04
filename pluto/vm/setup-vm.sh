@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-apk add --no-progress sudo ca-certificates zip unzip
+apk add --no-progress sudo ca-certificates zip unzip tzdata
 id pluto-api >/dev/null 2>&1 || adduser -D -H -s /sbin/nologin -h /var/lib/pluto pluto-api
 id pluto-tool >/dev/null 2>&1 || adduser -D -H -s /sbin/nologin -h /var/lib/pluto-workspace pluto-tool
 
@@ -39,6 +39,12 @@ done
 install -m 0440 pluto.sudoers /etc/sudoers.d/pluto-tool
 install -m 0755 pluto /usr/local/bin/pluto
 install -m 0755 pluto.init /etc/init.d/pluto
+sudo -n -u pluto-api /usr/local/bin/pluto --vm-migrate-schedules
+if rc-service crond status >/dev/null 2>&1; then
+    rc-service crond stop
+fi
+ln -sfn /usr/share/zoneinfo/Etc/UTC /etc/localtime
+printf 'Etc/UTC\n' > /etc/timezone
 rc-update add pluto default
 rc-service pluto start
 rc-update add crond default

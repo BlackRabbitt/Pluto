@@ -53,6 +53,6 @@ Run the same install command to apply the source in your checkout. Use `pluto/vm
 
 You can also [use Pluto from Terminal](../pluto/vm/README.md#use-pluto-without-desktop) or [rename an existing instance to `plutoVM`](../pluto/vm/README.md#name-or-rename-a-vm).
 
-Scheduled jobs use the guest’s time zone, which appears in **Background jobs**. [Change the VM time zone](../pluto/vm/README.md#change-the-vm-time-zone)
+The VM runs in UTC. Enter one-time schedules using your Mac’s local time. Recurring schedules keep the time zone displayed in **Background jobs**. [Schedule a saved goal](../pluto/vm/README.md#schedule-a-saved-goal)
 
 Once connected, **Settings → VM runtime** shows the VM’s status, allocated resources, and live CPU and RAM usage. Start, stop, or restart that VM from the same panel. [VM settings and runtime](../pluto/vm/README.md#configure-a-vm-in-desktop)

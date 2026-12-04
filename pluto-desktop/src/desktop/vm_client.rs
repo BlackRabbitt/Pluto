@@ -1,8 +1,11 @@
 use super::{
     ApprovalDecision, ApprovalRequest, ChatActivity, ChatComposer, CommonMarkCache, Desktop,
     Lookup, PickerCatalog, chat_list, chat_title, chat_transcript, context_usage, egui, field,
-    thinking_picker, tool_approval_dialog, vm_files::VmFiles, vm_jobs::VmJobs,
-    vm_settings::VmSettingsForm,
+    thinking_picker, tool_approval_dialog,
+    vm_files::{VmFiles, import_skill},
+    vm_jobs::{JobChat, VmJobs},
+    vm_packages::{VmPackages, install_package, resolve_chat_install},
+    vm_settings::{VmSettingsAction, VmSettingsForm},
 };
 use anyhow::{Context, Result, bail, ensure};
 use pluto::{
@@ -12,10 +15,12 @@ use pluto::{
         read_message, write_message,
     },
     history::ChatHistory,
+    packages::PackageOutcome,
     providers::{Provider, ThinkingLevel, ThinkingSetting},
     tools::{ApprovalRule, Config, ModelMode, valid_name},
 };
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
     process::Stdio,
@@ -27,6 +32,7 @@ use tokio::{io::BufReader, process::Command, runtime::Runtime, sync::oneshot};
 pub(super) struct DesktopApp {
     standalone: Option<Desktop>,
     vm: Option<VmClient>,
+    package_skips: BTreeMap<String, ChatPackageSkips>,
     logo: egui::TextureHandle,
 }
 
@@ -45,6 +51,7 @@ impl DesktopApp {
         let mut app = Self {
             standalone: None,
             vm: None,
+            package_skips: BTreeMap::new(),
             logo,
         };
         app.switch(instance, context)?;
@@ -59,16 +66,26 @@ impl DesktopApp {
     }
 
     fn switch(&mut self, instance: Option<String>, context: &egui::Context) -> Result<()> {
-        if let Some(instance) = instance {
-            self.vm = Some(VmClient::new(instance, context.clone(), self.logo.clone())?);
+        let next = if let Some(instance) = instance {
+            Some(VmClient::new(instance, context.clone(), self.logo.clone())?)
         } else {
             if self.standalone.is_none() {
                 let mut desktop = Desktop::new()?;
                 desktop.logo = Some(self.logo.clone());
                 self.standalone = Some(desktop);
             }
-            self.vm = None;
+            None
+        };
+        if let Some(current) = &mut self.vm {
+            self.package_skips.insert(
+                current.instance.clone(),
+                std::mem::take(&mut current.skipped_packages),
+            );
         }
+        self.vm = next.map(|mut vm| {
+            vm.skipped_packages = self.package_skips.remove(&vm.instance).unwrap_or_default();
+            vm
+        });
         Ok(())
     }
 
@@ -117,8 +134,27 @@ pub(super) struct VmPicker {
     instances: Lookup<Vec<String>>,
     selection: Option<Option<String>>,
     notice: Option<String>,
-    new_vm: Option<String>,
+    new_vm: Option<NewVm>,
     creation: Lookup<()>,
+}
+
+#[derive(Clone)]
+struct NewVm {
+    name: String,
+    cpus: u32,
+    memory_mib: u32,
+    disk_gib: u32,
+}
+
+impl Default for NewVm {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            cpus: 2,
+            memory_mib: 512,
+            disk_gib: 4,
+        }
+    }
 }
 
 impl VmPicker {
@@ -150,7 +186,7 @@ impl VmPicker {
                 && ui.add_enabled(!busy, egui::Button::new("New VM")).clicked()
             {
                 self.creation = Lookup::Idle;
-                self.new_vm = Some(String::new());
+                self.new_vm = Some(NewVm::default());
             }
         });
         let instances = match &self.instances {
@@ -179,39 +215,58 @@ impl VmPicker {
             }
         });
 
-        if let Some(name) = &mut self.new_vm {
+        if let Some(draft) = &mut self.new_vm {
             ui.add_enabled_ui(!creating, |ui| {
-                field(ui, "VM name", name, "pluto-work");
+                field(ui, "VM name", &mut draft.name, "pluto-work");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("vCPUs");
+                    ui.add(egui::DragValue::new(&mut draft.cpus).range(1..=u32::MAX));
+                    ui.label("RAM");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.memory_mib)
+                            .range(512..=u32::MAX)
+                            .speed(64)
+                            .suffix(" MiB"),
+                    );
+                    ui.label("Disk");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.disk_gib)
+                            .range(4..=u32::MAX)
+                            .suffix(" GiB"),
+                    );
+                });
             });
+            let target = draft.name.trim();
             if creating {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(format!("Creating {name}…"));
+                    ui.label(format!("Creating {target}…"));
                 });
             } else {
-                let target = name.trim().to_owned();
                 let duplicate = instances
                     .iter()
-                    .any(|instance| instance.eq_ignore_ascii_case(&target))
-                    || current.is_some_and(|instance| instance.eq_ignore_ascii_case(&target));
-                let valid = valid_instance(&target);
+                    .any(|instance| instance.eq_ignore_ascii_case(target))
+                    || current.is_some_and(|instance| instance.eq_ignore_ascii_case(target));
+                let valid = valid_instance(target);
                 if duplicate {
                     ui.label("A VM with that name already exists.");
                 } else if !target.is_empty() && !valid {
                     ui.label("Use up to 64 letters, numbers, hyphens, or underscores. Start with a letter, number, or underscore.");
                 }
-                ui.horizontal(|ui| {
+                let cancel = ui.horizontal(|ui| {
                     if ui
                         .add_enabled(!busy && valid && !duplicate, egui::Button::new("Create VM"))
                         .clicked()
                     {
-                        self.creation.start(runtime, ui.ctx(), create_vm(target));
+                        self.creation
+                            .start(runtime, ui.ctx(), create_vm(draft.clone()));
                     }
-                    if ui.button("Cancel").clicked() {
-                        self.new_vm = None;
-                        self.creation = Lookup::Idle;
-                    }
+                    ui.button("Cancel").clicked()
                 });
+                if cancel.inner {
+                    self.new_vm = None;
+                    self.creation = Lookup::Idle;
+                }
             }
         }
         match &self.creation {
@@ -276,7 +331,7 @@ fn lima_executable() -> Result<PathBuf> {
         .context("Could not find limactl. Install Lima and set up Pluto VM.")
 }
 
-fn lima_command() -> Result<Command> {
+pub(super) fn lima_command() -> Result<Command> {
     let home = std::env::var_os("PLUTO_LIMA_HOME")
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|home| home.join(".pluto-lima")))
@@ -323,9 +378,14 @@ pub(super) fn vm_helper_command(instance: &str) -> Result<Command> {
     Ok(command)
 }
 
-async fn create_vm(instance: String) -> Result<()> {
-    let output = vm_helper_command(&instance)?
-        .args(["create", &instance])
+async fn create_vm(draft: NewVm) -> Result<()> {
+    let instance = draft.name.trim();
+    let memory_gib = f64::from(draft.memory_mib) / 1024.0;
+    let output = vm_helper_command(instance)?
+        .args(["create", instance])
+        .arg(format!("--cpus={}", draft.cpus))
+        .arg(format!("--memory={memory_gib}"))
+        .arg(format!("--disk={}", draft.disk_gib))
         .output()
         .await
         .context("Could not start the Pluto VM installer")?;
@@ -549,6 +609,8 @@ impl VmPower {
     }
 }
 
+type ChatPackageSkips = BTreeMap<String, BTreeSet<String>>;
+
 pub(super) struct VmClient {
     instance: String,
     logo: Option<egui::TextureHandle>,
@@ -579,6 +641,9 @@ pub(super) struct VmClient {
     page: VmPage,
     files: VmFiles,
     jobs: VmJobs,
+    packages: VmPackages,
+    skipped_packages: ChatPackageSkips,
+    package_prompt: Option<PackagePrompt>,
     picker: VmPicker,
     settings_form: Option<VmSettingsForm>,
     settings_load_attempted: bool,
@@ -600,6 +665,14 @@ enum ClientEvent {
     Decision(Decision),
     Finished(Result<()>),
     PowerFinished(VmPower, Result<()>),
+    PackagePrompt(PackagePrompt),
+    PackageSkipped(String),
+    InstallingPackage(String),
+}
+
+struct PackagePrompt {
+    package: String,
+    reply: oneshot::Sender<bool>,
 }
 
 struct Decision {
@@ -658,6 +731,9 @@ impl VmClient {
             page: VmPage::Chat,
             files: VmFiles::default(),
             jobs: VmJobs::default(),
+            packages: VmPackages::default(),
+            skipped_packages: BTreeMap::new(),
+            package_prompt: None,
             picker: VmPicker::default(),
             settings_form: None,
             settings_load_attempted: false,
@@ -668,35 +744,62 @@ impl VmClient {
     }
 
     fn request(&mut self, request: Request, context: &egui::Context) {
+        self.start_request(VmSettingsAction::Request(request), context);
+    }
+
+    fn start_request(&mut self, action: VmSettingsAction, context: &egui::Context) {
+        use VmSettingsAction::Request as Api;
+
         self.busy = true;
-        if matches!(request, Request::VmSettings) {
+        if matches!(action, Api(Request::VmSettings)) {
             self.settings_load_attempted = true;
         }
         self.warning = None;
         self.tool_progress = None;
         self.chat_activity.stop_review();
-        self.status = match &request {
-            Request::History => "Connecting to Pluto VM…",
-            Request::OpenChat { .. } => "Opening saved chat…",
-            Request::MoveChat { archive: true, .. } => "Archiving chat…",
-            Request::MoveChat { archive: false, .. } => "Restoring chat…",
-            Request::ForgetApproval { .. } => "Removing saved approval…",
-            Request::VmSettings => "Loading VM settings…",
-            Request::SaveVmSettings { .. } => "Saving VM settings…",
-            Request::InspectSkill { .. } | Request::ImportSkill { .. } => "Adding skill…",
+        self.status = match &action {
+            Api(Request::History) => "Connecting to Pluto VM…",
+            Api(Request::OpenChat { .. }) => "Opening saved chat…",
+            Api(Request::ContinueGoalRun { .. }) => "Opening background run in Chat…",
+            Api(Request::MoveChat { archive: true, .. }) => "Archiving chat…",
+            Api(Request::MoveChat { archive: false, .. }) => "Restoring chat…",
+            Api(Request::ForgetApproval { .. }) => "Removing saved approval…",
+            Api(Request::VmSettings) => "Loading VM settings…",
+            Api(Request::SaveVmSettings { .. }) => "Saving VM settings…",
+            Api(Request::InspectSkill { .. } | Request::ImportSkill { .. }) => "Adding skill…",
+            VmSettingsAction::ImportSkill(_) => "Importing skill folder…",
             _ => "Preparing turn…",
         }
         .into();
         let context = context.clone();
         let instance = self.instance.clone();
         let sender = self.sender.clone();
+        let skipped = match &action {
+            Api(Request::SendChat {
+                chat_id: Some(id),
+                desktop_packages: true,
+                ..
+            }) => self.skipped_packages.get(id).cloned().unwrap_or_default(),
+            _ => BTreeSet::new(),
+        };
         self.runtime.spawn(async move {
             let emit = |event| {
                 let result = sender.send(event);
                 context.request_repaint();
                 result
             };
-            let result = exchange(&instance, request, &emit).await;
+            let result = async {
+                match action {
+                    Api(request) => exchange(&instance, request, skipped, &emit).await,
+                    VmSettingsAction::ImportSkill(source) => {
+                        let path = import_skill(&instance, &source).await?;
+                        exchange(&instance, Request::InspectSkill { path: path.clone() }, BTreeSet::new(), &emit)
+                            .await
+                            .with_context(|| format!("Skill files were imported. To register them, add {path} using Path in VM."))
+                    }
+                }
+            }
+            .await;
             let _ = emit(ClientEvent::Finished(result));
         });
     }
@@ -814,6 +917,35 @@ impl VmClient {
     }
 
     fn approval(&mut self, context: &egui::Context) {
+        if let Some(prompt) = &self.package_prompt {
+            let choice = egui::Modal::new(egui::Id::new("vm_package_approval"))
+                .show(context, |ui| {
+                    ui.heading("Install package?");
+                    ui.label(format!(
+                        "Pluto requested {} for {}.",
+                        prompt.package, self.instance
+                    ));
+                    ui.label("The package will be installed as a VM administrator.");
+                    ui.weak("Skip applies to this package for the current chat.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Install").clicked() {
+                            Some(true)
+                        } else if ui.button("Skip").clicked() {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    })
+                    .inner
+                })
+                .inner;
+            if let Some(install) = choice
+                && let Some(prompt) = self.package_prompt.take()
+            {
+                let _ = prompt.reply.send(install);
+            }
+            return;
+        }
         let Some(pending) = self.decision.as_mut().filter(|pending| !pending.retry) else {
             return;
         };
@@ -846,6 +978,7 @@ impl VmClient {
     fn send(&mut self, context: &egui::Context) {
         if !self.ready
             || self.busy
+            || self.packages.is_installing()
             || self.composer.prompt.trim().is_empty()
             || self.archived_chat()
         {
@@ -859,16 +992,20 @@ impl VmClient {
         }
         let prompt = std::mem::take(&mut self.composer.prompt);
         let selection = std::mem::take(&mut self.composer.selection);
+        let timezone = pluto::agent::local_timezone();
         let request = if self.chats.is_some() {
             Request::SendChat {
                 chat_id: self.chat_id.clone(),
                 prompt: prompt.clone(),
                 selection: self.archived.is_some().then(|| selection.clone()),
                 thinking: self.thinking.clone(),
+                timezone,
+                desktop_packages: true,
             }
         } else {
             Request::Send {
                 prompt: prompt.clone(),
+                timezone,
             }
         };
         self.pending_send = Some((prompt, selection));
@@ -903,7 +1040,7 @@ impl VmClient {
     fn chat_ui(&mut self, ui: &mut egui::Ui) {
         let context = ui.ctx().clone();
         self.chat_heading(ui);
-        let enabled = self.ready && !self.busy;
+        let enabled = self.ready && !self.busy && !self.packages.is_installing();
         let archived = self.archived_chat();
         let picker_enabled = self.archived.is_some();
         if picker_enabled
@@ -1078,10 +1215,19 @@ impl VmClient {
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Settings");
-        self.picker
-            .show(ui, &self.runtime, self.busy, Some(&self.instance));
+        self.picker.show(
+            ui,
+            &self.runtime,
+            self.busy || self.packages.is_installing(),
+            Some(&self.instance),
+        );
         ui.heading(format!("{} settings", self.instance));
         self.runtime_ui(ui);
+        let running =
+            matches!(&self.resources, Lookup::Complete(Ok(info)) if info.status == "Running");
+        self.packages
+            .show(ui, &self.runtime, &self.instance, running, self.busy);
+        ui.separator();
         let action = ui
             .add_enabled_ui(self.ready && !self.busy, |ui| {
                 if let Some(form) = &mut self.settings_form {
@@ -1093,20 +1239,15 @@ impl VmClient {
                         self.archived.is_some(),
                     )
                 } else {
-                    Ok(ui
-                        .button("Reload settings")
+                    ui.button("Reload settings")
                         .clicked()
-                        .then_some(Request::VmSettings))
+                        .then_some(VmSettingsAction::Request(Request::VmSettings))
                 }
             })
             .inner;
-        match action {
-            Ok(Some(request)) => {
-                self.settings_status = None;
-                self.request(request, ui.ctx());
-            }
-            Err(error) => self.warning = Some(format!("{error:#}")),
-            Ok(None) => {}
+        if let Some(action) = action {
+            self.settings_status = None;
+            self.start_request(action, ui.ctx());
         }
         if let Some(status) = &self.settings_status {
             ui.label(status);
@@ -1142,7 +1283,10 @@ impl VmClient {
                     ] {
                         if resources.status == status
                             && ui
-                                .add_enabled(!self.busy, egui::Button::new(label))
+                                .add_enabled(
+                                    !self.busy && !self.packages.is_installing(),
+                                    egui::Button::new(label),
+                                )
                                 .clicked()
                         {
                             action = Some(power);
@@ -1198,6 +1342,7 @@ impl eframe::App for VmClient {
         self.composer.picker_catalog.poll();
         self.capabilities.poll();
         self.saved_approvals.poll();
+        self.packages.poll();
         while let Ok(event) = self.events.try_recv() {
             match event {
                 ClientEvent::Response(Response::History {
@@ -1290,6 +1435,7 @@ impl eframe::App for VmClient {
                 ClientEvent::Finished(result) => {
                     self.busy = false;
                     self.decision = None;
+                    self.package_prompt = None;
                     self.tool_progress = None;
                     self.chat_activity.stop_review();
                     self.status.clear();
@@ -1310,6 +1456,21 @@ impl eframe::App for VmClient {
                         Ok(()) => self.reconnect(context),
                         Err(error) => self.warning = Some(format!("{error:#}")),
                     }
+                }
+                ClientEvent::PackagePrompt(prompt) => {
+                    self.status = format!("Waiting for package approval · {}", prompt.package);
+                    self.package_prompt = Some(prompt);
+                }
+                ClientEvent::PackageSkipped(package) => {
+                    if let Some(id) = &self.chat_id {
+                        self.skipped_packages
+                            .entry(id.clone())
+                            .or_default()
+                            .insert(package);
+                    }
+                }
+                ClientEvent::InstallingPackage(package) => {
+                    self.status = format!("Installing {package}…");
                 }
             }
         }
@@ -1384,17 +1545,38 @@ impl eframe::App for VmClient {
             return;
         }
         if self.page == VmPage::Jobs {
-            egui::CentralPanel::default()
+            let chat = egui::CentralPanel::default()
                 .frame(
                     egui::Frame::central_panel(&context.style())
                         .inner_margin(egui::Margin::same(24)),
                 )
                 .show(context, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        self.jobs
-                            .show(ui, &self.runtime, &self.instance, self.ready);
-                    });
-                });
+                    egui::ScrollArea::vertical()
+                        .show(ui, |ui| {
+                            self.jobs.show(
+                                ui,
+                                &self.runtime,
+                                &self.instance,
+                                self.ready,
+                                !self.busy,
+                                self.composer.prompt.trim().is_empty(),
+                            )
+                        })
+                        .inner
+                })
+                .inner;
+            match chat {
+                Some(JobChat::Goal(prompt)) => {
+                    self.new_chat();
+                    self.composer.prompt = prompt;
+                    context.request_repaint();
+                }
+                Some(JobChat::Run(run_id)) => {
+                    self.page = VmPage::Chat;
+                    self.request(Request::ContinueGoalRun { run_id }, context);
+                }
+                None => {}
+            }
             self.approval(context);
             return;
         }
@@ -1419,6 +1601,7 @@ impl eframe::App for VmClient {
 async fn exchange(
     instance: &str,
     request: Request,
+    mut skipped: BTreeSet<String>,
     emit: &impl Fn(ClientEvent) -> std::result::Result<(), mpsc::SendError<ClientEvent>>,
 ) -> Result<()> {
     let mut command = lima_command()?;
@@ -1466,6 +1649,47 @@ async fn exchange(
                 error,
             } => (id, description, rule, error, false),
             Response::Retry { id, description } => (id, description, None, None, true),
+            Response::PackageInstall {
+                id,
+                package,
+                auto_approve,
+            } => {
+                ensure!(
+                    matches!(
+                        &request,
+                        Request::SendChat {
+                            desktop_packages: true,
+                            ..
+                        }
+                    ),
+                    "Unexpected VM package request"
+                );
+                let outcome = resolve_chat_install(
+                    &package,
+                    auto_approve,
+                    skipped.contains(&package),
+                    || async {
+                        let (reply, decision) = oneshot::channel();
+                        emit(ClientEvent::PackagePrompt(PackagePrompt { package: package.clone(), reply }))
+                            .map_err(|_| anyhow::anyhow!("Client closed"))?;
+                        tokio::select! {
+                            decision = decision => Ok(decision?),
+                            status = child.wait() => bail!("Connection closed while waiting for package approval ({})", status?),
+                        }
+                    },
+                    || async {
+                        emit(ClientEvent::InstallingPackage(package.clone()))
+                            .map_err(|_| anyhow::anyhow!("Client closed"))?;
+                        install_package(instance.to_owned(), package.clone()).await
+                    },
+                ).await?;
+                if outcome == PackageOutcome::Skipped && skipped.insert(package.clone()) {
+                    emit(ClientEvent::PackageSkipped(package))
+                        .map_err(|_| anyhow::anyhow!("Client closed"))?;
+                }
+                write_message(&mut input, &Request::PackageResult { id, outcome }).await?;
+                continue;
+            }
             Response::Complete => return Ok(()),
             Response::Error { message } => {
                 bail!("{}", vm_request_error(instance, &request, message))
@@ -1498,7 +1722,10 @@ async fn exchange(
 
 pub(super) async fn query_vm_api(instance: String, request: Request) -> Result<Response> {
     let (sender, events) = mpsc::channel();
-    exchange(&instance, request, &|event| sender.send(event)).await?;
+    exchange(&instance, request, BTreeSet::new(), &|event| {
+        sender.send(event)
+    })
+    .await?;
     match events
         .try_recv()
         .context("The VM did not return a response")?
@@ -1509,7 +1736,7 @@ pub(super) async fn query_vm_api(instance: String, request: Request) -> Result<R
 }
 
 pub(super) async fn command_vm_api(instance: &str, request: Request) -> Result<()> {
-    exchange(instance, request, &|_| Ok(())).await
+    exchange(instance, request, BTreeSet::new(), &|_| Ok(())).await
 }
 
 fn vm_request_error(instance: &str, request: &Request, message: String) -> String {
@@ -1528,6 +1755,13 @@ fn vm_request_error(instance: &str, request: &Request, message: String) -> Strin
     {
         return format!(
             "Update the Pluto service in {instance} to use Background jobs. From the updated source directory, run PLUTO_INSTANCE={instance} pluto/vm/vm install. Then choose Refresh."
+        );
+    }
+    if matches!(request, Request::ContinueGoalRun { .. })
+        && message.contains("unknown variant `continue_goal_run`")
+    {
+        return format!(
+            "Update the Pluto service in {instance} to continue background runs in Chat. From the updated source directory, run PLUTO_INSTANCE={instance} pluto/vm/vm install."
         );
     }
     if matches!(request, Request::VmSettings) && message.contains("unknown variant `vm_settings`") {
@@ -1862,9 +2096,11 @@ mod tests {
         let position = button_position(&render(&mut picker, Vec::new()), "New VM")
             .context("New VM button is missing")?;
         click(&mut picker, position);
-        assert_eq!(picker.new_vm.as_deref(), Some(""));
+        let draft = picker.new_vm.as_mut().context("New VM form did not open")?;
+        assert!(draft.name.is_empty());
+        assert_eq!((draft.cpus, draft.memory_mib, draft.disk_gib), (2, 512, 4));
 
-        picker.new_vm = Some("Pluto-Work".into());
+        draft.name = "Pluto-Work".into();
         render(&mut picker, Vec::new());
         let output = render(&mut picker, Vec::new());
         assert!(button_position(&output, "A VM with that name already exists.").is_some());
@@ -1873,7 +2109,7 @@ mod tests {
         click(&mut picker, position);
         assert!(matches!(picker.creation, Lookup::Idle));
 
-        picker.new_vm = Some("pluto-personal".into());
+        picker.new_vm.as_mut().unwrap().name = "pluto-personal".into();
         picker.creation = Lookup::Complete(Ok(()));
         render(&mut picker, Vec::new());
         assert!(picker.new_vm.is_none());

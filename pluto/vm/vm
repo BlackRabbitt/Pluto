@@ -25,7 +25,7 @@ usage() {
 Manage Pluto VM, the optional sandbox for Pluto.
 
 Usage: pluto/vm/vm install [--latest]
-       pluto/vm/vm create INSTANCE
+       pluto/vm/vm create INSTANCE [--cpus=COUNT] [--memory=GIB] [--disk=GIB]
        pluto/vm/vm build OUTPUT_BINARY
        pluto/vm/vm setup PATH_TO_ALPINE_ARM64_PLUTO
        pluto/vm/vm start | stop | status | api
@@ -34,6 +34,7 @@ Usage: pluto/vm/vm install [--latest]
        pluto/vm/vm import HOST_FILE WORKSPACE_NAME
        pluto/vm/vm import --path HOST_FILE WORKSPACE_PATH
        pluto/vm/vm import --folder HOST_FOLDER WORKSPACE_PATH
+       pluto/vm/vm import --skill HOST_FOLDER SKILL_NAME
        pluto/vm/vm export WORKSPACE_NAME > HOST_FILE
        pluto/vm/vm export --path WORKSPACE_PATH > HOST_FILE
        pluto/vm/vm export --folder WORKSPACE_PATH > HOST_ZIP
@@ -80,6 +81,17 @@ workspace_access() {
             trap '\''rm -rf -- "$staging"'\'' EXIT
             cat > "$staging/folder.zip"
             unzip -q "$staging/folder.zip" -d "$staging/content"
+            if [ "${4:-}" = skill ]; then
+                skill_folder="$staging/content/$3"
+                skill_file="$skill_folder/SKILL.md"
+                if [ ! -f "$skill_file" ] || [ -L "$skill_file" ]; then
+                    echo "The skill folder must contain a regular SKILL.md" >&2
+                    exit 1
+                fi
+                # The API account reads the instructions. The tool account owns the bundle.
+                chmod a+x -- "$skill_folder"
+                chmod a+r -- "$skill_file"
+            fi
         fi
 
         folder=./${2##*/}
@@ -134,7 +146,10 @@ workspace_access() {
             ;;
         import-folder)
             # Reserve the destination so concurrent imports cannot replace it.
-            mkdir -- "$folder"
+            if ! mkdir -- "$folder"; then
+                echo "Could not create workspace folder: $2" >&2
+                exit 1
+            fi
             if ! mv -fT -- "$staging/content/$3" "$folder"; then
                 rmdir -- "$folder"
                 exit 1
@@ -167,7 +182,7 @@ port() {
 }
 
 if [ "${1:-}" = create ]; then
-    [ "$#" -eq 2 ] || usage
+    [ "$#" -ge 2 ] || usage
     instance=$2
     export PLUTO_INSTANCE="$instance"
 fi
@@ -175,6 +190,26 @@ validate_instance "$instance"
 
 case "${1:-}" in
     create)
+        shift 2
+        for option do
+            value=${option#*=}
+            case "$option" in
+                --cpus=*)
+                    case "$value" in ''|*[!0-9]*) usage ;; esac
+                    minimum=1
+                    ;;
+                --memory=*) minimum=0.5 ;;
+                --disk=*) minimum=4 ;;
+                *) usage ;;
+            esac
+            if ! PLUTO_ALLOCATION="$value" awk -v minimum="$minimum" 'BEGIN {
+                value = ENVIRON["PLUTO_ALLOCATION"]
+                exit !(value ~ /^[0-9]+([.][0-9]+)?$/ && value + 0 >= minimum && value + 0 <= 4294967295)
+            }'; then
+                printf 'Invalid allocation for %s. Minimum: %s.\n' "${option%%=*}" "$minimum" >&2
+                exit 2
+            fi
+        done
         instances=$(limactl list --format '{{.Name}}')
         if printf '%s\n' "$instances" | grep -Fixq -- "$instance"; then
             echo "A Lima instance named '$instance' already exists." >&2
@@ -183,7 +218,7 @@ case "${1:-}" in
         staging=$(mktemp -d)
         trap 'rm -rf -- "$staging"' EXIT
         "$assets/vm" build "$staging/pluto"
-        limactl create --tty=false --name="$instance" "$assets/lima.yaml"
+        limactl create --tty=false --name="$instance" "$@" "$assets/lima.yaml"
         if ! "$assets/vm" setup "$staging/pluto"; then
             echo "VM '$instance' was created. Run PLUTO_INSTANCE=$instance pluto/vm/vm install to finish setup." >&2
             exit 1
@@ -335,9 +370,17 @@ case "${1:-}" in
             workspace_access import-file "$workspace_path" < "$3" > /dev/null
             exit
         fi
-        if [ "$#" -eq 4 ] && [ "$2" = --folder ]; then
+        if [ "$#" -eq 4 ] && { [ "$2" = --folder ] || [ "$2" = --skill ]; }; then
             [ -d "$3" ] || usage
-            folder_path "$4"
+            if [ "$2" = --skill ]; then
+                case "$4" in
+                    ''|*[!a-zA-Z0-9_-]*) usage ;;
+                esac
+                [ "${#4}" -le 64 ] || usage
+                folder_path "skills/$4"
+            else
+                folder_path "$4"
+            fi
             source_dir=$(CDPATH='' cd -- "$3/." && pwd -P)
             source_name=$(basename -- "$source_dir")
             staging=$(mktemp -d)
@@ -346,7 +389,7 @@ case "${1:-}" in
                 cd -- "$(dirname -- "$source_dir")"
                 zip -qry -MM "$staging/folder.zip" "./$source_name"
             )
-            workspace_access import-folder "$workspace_path" "$source_name" < "$staging/folder.zip" > /dev/null
+            workspace_access import-folder "$workspace_path" "$source_name" "${2#--}" < "$staging/folder.zip" > /dev/null
             exit
         fi
         [ "$#" -eq 3 ] && [ -f "$2" ] || usage

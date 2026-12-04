@@ -1,5 +1,6 @@
 use super::{Lookup, egui, vm_client::vm_helper_command};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use pluto::tools::Config;
 use std::{
     fs::{self, File, OpenOptions},
     os::unix::fs::OpenOptionsExt,
@@ -319,6 +320,25 @@ async fn import(instance: String, folder: PathBuf, directory: bool) -> Result<Tr
         .arg(folder.join(name));
     vm_output(command, Stdio::null()).await?;
     Ok(Transfer::Imported)
+}
+
+pub(super) async fn import_skill(instance: &str, source: &Path) -> Result<String> {
+    let file = if source.is_dir() {
+        source.join("SKILL.md")
+    } else {
+        source.to_owned()
+    };
+    ensure!(
+        file.file_name().is_some_and(|name| name == "SKILL.md")
+            && fs::symlink_metadata(&file).is_ok_and(|metadata| metadata.is_file()),
+        "Choose a skill folder containing a regular SKILL.md, or select that file"
+    );
+    let (name, skill) = Config::inspect_skill(&file)?;
+    let folder = skill.path.parent().context("Skill folder is missing")?;
+    let mut command = vm_helper_command(instance)?;
+    command.args(["import", "--skill"]).arg(folder).arg(&name);
+    vm_output(command, Stdio::null()).await?;
+    Ok(format!("{WORKSPACE}/skills/{name}/SKILL.md"))
 }
 
 async fn export(instance: String, folder: PathBuf, entry: Entry) -> Result<Transfer> {

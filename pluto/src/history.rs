@@ -58,6 +58,9 @@ struct ChatTitle {
 impl ChatStore {
     pub fn chat_id(path: &Path) -> Option<&str> {
         let id = path.file_stem()?.to_str()?;
+        if let Some(run_id) = id.strip_prefix("job-") {
+            return valid_run_id(run_id).then_some(id);
+        }
         let mut parts = id.splitn(3, '-');
         parts.next()?.parse::<u128>().ok()?;
         parts.next()?.parse::<u32>().ok()?;
@@ -176,6 +179,20 @@ impl ChatStore {
         Ok(chat)
     }
 
+    pub fn open_job_chat(&self, run_id: &str, seed: &ChatHistory) -> Result<PathBuf> {
+        ensure!(valid_run_id(run_id), "Invalid goal run ID");
+        let filename = format!("job-{run_id}.json");
+        let path = self.directory.join(&filename);
+        if path.try_exists()? {
+            return Ok(path);
+        }
+        let archived = self.archive_directory().join(filename);
+        if archived.try_exists()? {
+            return Ok(archived);
+        }
+        Ok(self.save(Some(&path), seed)?.path)
+    }
+
     pub fn save(&self, path: Option<&Path>, history: &ChatHistory) -> Result<ChatEntry> {
         fs::create_dir_all(&self.directory).context("Could not create the chat history folder")?;
         let path = match path {
@@ -225,6 +242,14 @@ impl ChatStore {
         result?;
         Ok(ChatEntry { path, title })
     }
+}
+
+pub fn valid_run_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn unique_id() -> Result<String> {

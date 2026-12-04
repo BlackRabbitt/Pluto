@@ -62,6 +62,8 @@ pub enum Request {
     },
     Send {
         prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<String>,
     },
     SendChat {
         chat_id: Option<String>,
@@ -70,6 +72,10 @@ pub enum Request {
         selection: Option<TurnSelection>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thinking: Option<ThinkingSetting>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<String>,
+        #[serde(default)]
+        desktop_packages: bool,
     },
     SaveGoal {
         goal_id: String,
@@ -81,6 +87,9 @@ pub enum Request {
         scheduled_minute: Option<i64>,
     },
     GoalRun {
+        run_id: String,
+    },
+    ContinueGoalRun {
         run_id: String,
     },
     CancelGoalRun {
@@ -104,17 +113,29 @@ pub enum Request {
         goal_id: String,
         due: i64,
     },
+    FireRecurringGoal {
+        goal_id: String,
+    },
     Decision {
         id: u64,
         accept: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remember: Option<ApprovalScope>,
     },
+    PackageResult {
+        id: u64,
+        outcome: crate::packages::PackageOutcome,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    PackageInstall {
+        id: u64,
+        package: String,
+        auto_approve: bool,
+    },
     History {
         history: ChatHistory,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,7 +227,7 @@ pub enum Response {
 #[serde(untagged, deny_unknown_fields)]
 pub enum GoalSchedule {
     Once {
-        local_at: chrono::NaiveDateTime,
+        utc_at: chrono::DateTime<chrono::Utc>,
     },
     Recurring {
         hour: u8,
@@ -214,7 +235,14 @@ pub enum GoalSchedule {
         /// An empty list means every day.
         #[serde(default)]
         weekdays: Vec<chrono::Weekday>,
+        /// IANA zone for the recurring wall-clock time.
+        #[serde(default = "utc_timezone")]
+        timezone: String,
     },
+}
+
+fn utc_timezone() -> String {
+    "UTC".into()
 }
 
 #[derive(Debug, Deserialize, Serialize)]

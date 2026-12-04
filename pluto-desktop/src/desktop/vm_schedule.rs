@@ -1,7 +1,10 @@
 use super::{Lookup, egui, vm_client::query_vm_api};
 use anyhow::{Result, bail};
-use chrono::{DateTime, FixedOffset, NaiveDate, Timelike, Weekday};
-use pluto::api::{GoalSchedule, Request, Response};
+use chrono::{DateTime, FixedOffset, Local, NaiveDate, TimeZone, Timelike, Utc, Weekday};
+use pluto::{
+    agent::local_timezone,
+    api::{GoalSchedule, Request, Response},
+};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
@@ -27,7 +30,6 @@ pub(super) struct VmSchedule {
 
 pub(super) struct ScheduleSnapshot {
     schedule: Option<GoalSchedule>,
-    timezone: Option<String>,
 }
 
 pub(super) struct ScheduleUpdate(pub Option<GoalSchedule>);
@@ -45,6 +47,8 @@ struct ScheduleDraft {
     hour: u8,
     minute: u8,
     days: [bool; 7],
+    timezone: Option<String>,
+    saved_local_at: Option<DateTime<FixedOffset>>,
 }
 
 impl Default for ScheduleDraft {
@@ -56,6 +60,8 @@ impl Default for ScheduleDraft {
             hour: 9,
             minute: 0,
             days: [true; 7],
+            timezone: None,
+            saved_local_at: None,
         }
     }
 }
@@ -63,27 +69,56 @@ impl Default for ScheduleDraft {
 impl ScheduleDraft {
     fn from_schedule(schedule: Option<&GoalSchedule>) -> Self {
         match schedule {
-            Some(GoalSchedule::Once { local_at }) => Self {
-                enabled: true,
-                date: local_at.date().to_string(),
-                hour: local_at.hour() as u8,
-                minute: local_at.minute() as u8,
-                ..Self::default()
-            },
+            Some(GoalSchedule::Once { utc_at }) => {
+                let mut draft = Self {
+                    enabled: true,
+                    ..Self::default()
+                };
+                draft.set_once_time(utc_at.with_timezone(&Local).fixed_offset());
+                draft
+            }
             Some(GoalSchedule::Recurring {
                 hour,
                 minute,
                 weekdays,
+                timezone,
             }) => Self {
                 enabled: true,
                 frequency: Frequency::Recurring,
                 hour: *hour,
                 minute: *minute,
                 days: DAYS.map(|day| weekdays.is_empty() || weekdays.contains(&day)),
+                timezone: Some(timezone.clone()),
                 ..Self::default()
             },
             None => Self::default(),
         }
+    }
+
+    fn set_once_time(&mut self, local: DateTime<FixedOffset>) {
+        self.date = local.date_naive().to_string();
+        self.hour = local.hour() as u8;
+        self.minute = local.minute() as u8;
+        self.saved_local_at = Some(local);
+    }
+
+    fn refresh_local_time(&mut self) {
+        if self.frequency == Frequency::Once
+            && let Some(previous) = self.saved_local_at
+        {
+            let local = previous.with_timezone(&Local).fixed_offset();
+            if previous.offset() != local.offset()
+                && self.date.trim() == previous.date_naive().to_string()
+                && u32::from(self.hour) == previous.hour()
+                && u32::from(self.minute) == previous.minute()
+            {
+                self.set_once_time(local);
+            }
+        }
+    }
+
+    fn recurring_timezone(&self) -> Option<String> {
+        self.timezone.clone().or_else(local_timezone)
     }
 
     fn schedule(&self) -> std::result::Result<Option<GoalSchedule>, &'static str> {
@@ -97,7 +132,20 @@ impl ScheduleDraft {
                 let local_at = date
                     .and_hms_opt(self.hour.into(), self.minute.into(), 0)
                     .ok_or("Choose a valid time.")?;
-                GoalSchedule::Once { local_at }
+                let utc_at = if let Some(saved) = self.saved_local_at
+                    && saved.naive_local() == local_at
+                {
+                    saved.to_utc()
+                } else {
+                    Local
+                        .from_local_datetime(&local_at)
+                        .single()
+                        .ok_or(
+                            "This local time is ambiguous or does not exist. Choose another time.",
+                        )?
+                        .to_utc()
+                };
+                GoalSchedule::Once { utc_at }
             }
             Frequency::Recurring => {
                 if !self.days.contains(&true) {
@@ -116,6 +164,9 @@ impl ScheduleDraft {
                     hour: self.hour,
                     minute: self.minute,
                     weekdays,
+                    timezone: self
+                        .recurring_timezone()
+                        .ok_or("Could not identify this Mac’s time zone.")?,
                 }
             }
         };
@@ -131,10 +182,7 @@ impl VmSchedule {
     pub(super) fn remember_goal(&mut self, goal_id: &str) {
         if self.goal_id.is_none() {
             self.goal_id = Some(goal_id.to_owned());
-            self.saved = Some(ScheduleSnapshot {
-                schedule: None,
-                timezone: None,
-            });
+            self.saved = Some(ScheduleSnapshot { schedule: None });
         }
     }
 
@@ -151,7 +199,6 @@ impl VmSchedule {
         instance: &str,
         goal_id: Option<&str>,
         can_apply: bool,
-        vm_time: Option<DateTime<FixedOffset>>,
     ) -> Option<ScheduleUpdate> {
         if self.goal_id.as_deref() != goal_id {
             *self = Self {
@@ -160,6 +207,8 @@ impl VmSchedule {
             };
         }
         self.poll();
+        self.draft.refresh_local_time();
+        let now = Utc::now();
         ui.heading("Schedule");
         if let Some(goal_id) = goal_id {
             let initial = self.saved.is_none();
@@ -168,9 +217,8 @@ impl VmSchedule {
                 .is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
             let due = self.saved.as_ref().is_some_and(|snapshot| {
                 matches!(
-                    (&snapshot.schedule, vm_time),
-                    (Some(GoalSchedule::Once { local_at }), Some(now))
-                        if now.naive_local() >= *local_at
+                    &snapshot.schedule,
+                    Some(GoalSchedule::Once { utc_at }) if now >= *utc_at
                 ) && self.draft.schedule().ok().as_ref() == Some(&snapshot.schedule)
             });
             if (initial || due) && elapsed && self.error.is_none() && !self.is_busy() {
@@ -196,7 +244,7 @@ impl VmSchedule {
             });
             if self.draft.frequency == Frequency::Once {
                 if self.draft.date.is_empty()
-                    && let Some(tomorrow) = vm_time.and_then(|time| time.date_naive().succ_opt())
+                    && let Some(tomorrow) = now.with_timezone(&Local).date_naive().succ_opt()
                 {
                     self.draft.date = tomorrow.to_string();
                 }
@@ -225,17 +273,16 @@ impl VmSchedule {
                     }
                 });
             }
+            match self.draft.frequency {
+                Frequency::Once => ui.weak("Time on this Mac"),
+                Frequency::Recurring => ui.weak(
+                    self.draft
+                        .recurring_timezone()
+                        .as_deref()
+                        .unwrap_or("Time zone unavailable"),
+                ),
+            };
         }
-        ui.weak(
-            match self
-                .saved
-                .as_ref()
-                .and_then(|snapshot| snapshot.timezone.as_ref())
-            {
-                Some(timezone) => format!("VM time zone · {timezone}"),
-                None => "Times use the VM’s local time.".into(),
-            },
-        );
 
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -252,15 +299,15 @@ impl VmSchedule {
                 return None;
             }
         };
-        if let (Some(GoalSchedule::Once { local_at }), Some(now)) = (&schedule, vm_time)
-            && *local_at <= now.naive_local()
+        if let Some(GoalSchedule::Once { utc_at }) = &schedule
+            && *utc_at <= now
             && self
                 .saved
                 .as_ref()
                 .and_then(|snapshot| snapshot.schedule.as_ref())
                 != schedule.as_ref()
         {
-            ui.label("Choose a future VM local time.");
+            ui.label("Choose a time in the future.");
             return None;
         }
         let changed = self
@@ -311,9 +358,7 @@ impl VmSchedule {
 
 pub(super) fn schedule_response(response: Response) -> Result<ScheduleSnapshot> {
     match response {
-        Response::GoalSchedule { schedule, timezone } => {
-            Ok(ScheduleSnapshot { schedule, timezone })
-        }
+        Response::GoalSchedule { schedule, .. } => Ok(ScheduleSnapshot { schedule }),
         _ => bail!("The VM returned an unexpected schedule response"),
     }
 }
@@ -328,6 +373,7 @@ mod tests {
             hour: 9,
             minute: 0,
             weekdays: Vec::new(),
+            timezone: "Europe/Berlin".into(),
         };
         let mut draft = ScheduleDraft::from_schedule(Some(&daily));
         assert_eq!(draft.schedule().unwrap(), Some(daily));
@@ -336,18 +382,24 @@ mod tests {
             hour: 9,
             minute: 0,
             weekdays: vec![Weekday::Mon, Weekday::Fri],
+            timezone: "Europe/Berlin".into(),
         };
         assert_eq!(draft.schedule().unwrap(), Some(weekly.clone()));
         assert_eq!(ScheduleDraft::from_schedule(Some(&weekly)).days, draft.days);
         draft.enabled = false;
         assert_eq!(draft.schedule().unwrap(), None);
 
-        let local_at = "2030-07-16T08:30:00".parse::<chrono::NaiveDateTime>()?;
-        let once = GoalSchedule::Once { local_at };
+        let utc_at = "2030-07-16T08:30:00Z".parse::<DateTime<Utc>>()?;
+        let once = GoalSchedule::Once { utc_at };
+        let draft = ScheduleDraft::from_schedule(Some(&once));
+        assert_eq!(draft.hour, utc_at.with_timezone(&Local).hour() as u8);
         assert_eq!(
-            ScheduleDraft::from_schedule(Some(&once))
-                .schedule()
-                .unwrap(),
+            ScheduleDraft {
+                saved_local_at: None,
+                ..draft
+            }
+            .schedule()
+            .unwrap(),
             Some(once)
         );
         Ok(())

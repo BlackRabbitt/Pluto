@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use pluto::agent::{self, ApprovalDecision, Event, TokenUsage, ToolPhase, TurnSelection};
 use pluto::diagnostics::Trace;
 use pluto::model_fallback::{FallbackModel, FallbackSettings, ModelCooldowns};
+use pluto::packages::PackageOutcome;
 use pluto::providers::{Connection, Provider, ThinkingSetting};
 use pluto::tools::{
     ApprovalRule, Config, Mcp, McpToolId, ModelMode, ModelProfile, ModelSettings, ToolSet,
@@ -48,6 +49,7 @@ async fn chat(
         history,
         thinking,
         selection,
+        None,
         &ModelCooldowns::default(),
         &Trace::default(),
         emit,
@@ -74,6 +76,67 @@ async fn http_fixture(script: &Path) -> Result<(Child, u16)> {
         .parse()
         .context("Fixture did not report a port")?;
     Ok((http, port))
+}
+
+#[tokio::test]
+async fn desktop_vm_package_tool_resumes_without_retrying() -> Result<()> {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture.py");
+    let (_http, port) = http_fixture(&script).await?;
+    let config = Config {
+        models: model_settings(
+            Provider::OpenAiCompatible,
+            format!("http://127.0.0.1:{port}/v1"),
+            "package-install-fixture".into(),
+        ),
+        vm_tools: true,
+        auto_approve_tools: true,
+        ..Config::default()
+    };
+    for (vm_tools, desktop_packages) in [(true, false), (false, true)] {
+        let answer = chat(
+            Config {
+                vm_tools,
+                desktop_packages,
+                ..config.clone()
+            },
+            vec![("user".into(), "Disabled".into())],
+            None,
+            TurnSelection::default(),
+            |_| {},
+        )
+        .await?;
+        assert_eq!(answer, "Package installer disabled");
+    }
+
+    for outcome in [
+        PackageOutcome::Installed,
+        PackageOutcome::Skipped,
+        PackageOutcome::Failed("Repository unavailable".into()),
+    ] {
+        let installs = std::cell::Cell::new(0);
+        let answer = chat(
+            Config {
+                desktop_packages: true,
+                ..config.clone()
+            },
+            vec![("user".into(), outcome.message("tree"))],
+            None,
+            TurnSelection::default(),
+            |event| match event {
+                Event::InstallPackage(package, reply) => {
+                    assert_eq!(package, "tree");
+                    reply.send(outcome.clone()).unwrap();
+                    installs.set(installs.get() + 1);
+                }
+                Event::Approve(..) => panic!("Package requests use their own approval"),
+                _ => {}
+            },
+        )
+        .await?;
+        assert_eq!(answer, "Resumed after package result");
+        assert_eq!(installs.get(), 1);
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -104,6 +167,7 @@ async fn global_auto_approval_runs_and_tracks_terminal_and_mcp_calls() -> Result
         vec![("user".into(), "Run the fixture".into())],
         None,
         TurnSelection::default(),
+        None,
         &ModelCooldowns::default(),
         &trace,
         |event| match event {
@@ -157,6 +221,7 @@ async fn retry_model_call_after_503_reuses_tool_result() -> Result<()> {
         vec![("user".into(), "Run the fixture".into())],
         None,
         TurnSelection::default(),
+        None,
         &ModelCooldowns::default(),
         &trace,
         |event| match event {
@@ -233,6 +298,7 @@ async fn rate_limit_fallback_matches_metadata_and_reuses_tool_results() -> Resul
             vec![("user".into(), "Run the fixture".into())],
             Some(ThinkingSetting::Effort("high".into())),
             TurnSelection::default(),
+            None,
             &cooldowns,
             &trace,
             |event| match event {
@@ -403,6 +469,7 @@ async fn chat_enforces_the_tool_call_limit() -> Result<()> {
             vec![("user".into(), "Run the fixture".into())],
             None,
             TurnSelection::default(),
+            None,
             &ModelCooldowns::default(),
             &trace,
             |event| match event {
@@ -670,6 +737,10 @@ async fn pluto_loads_and_runs_the_test_notes_skill() -> Result<()> {
         let summary = config.add_skill(&summary_skill)?;
         let tools = ToolSet::connect(&config, |_| {}).await;
         let skill = tools.call("load_skill", json!({ "name": name })).await?;
+        assert!(skill.starts_with(&format!(
+            "Skill directory: {}\n",
+            example.canonicalize()?.display()
+        )));
         assert!(skill.contains("tests/test-notes/notes.py"));
 
         let args = json!({

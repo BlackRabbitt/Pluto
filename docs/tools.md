@@ -7,7 +7,7 @@
 - [Add an MCP server](#add-an-mcp-server)
 - [Manage approvals](#approvals-and-live-activity)
 
-The walkthrough below uses standalone mode. In VM mode, connect to the instance you want to edit and open **Settings**. You can register a skill from a VM path, import a portable `SKILL.md` from the Mac, and edit local or remote MCP servers. [Configure a VM in Desktop](../pluto/vm/README.md#configure-a-vm-in-desktop) · [Try the notes skill and MCP fixture in a VM](../pluto/vm/README.md#try-the-notes-skill-and-mcp-fixture)
+The walkthrough below uses standalone mode. In VM mode, connect to the instance you want to edit and open **Settings**. You can register a skill from a VM path, import a complete skill folder from the Mac, and edit local or remote MCP servers. Pluto receives the installed directory when it loads a skill and can use it to resolve paths to bundled scripts. [Configure a VM in Desktop](../pluto/vm/README.md#configure-a-vm-in-desktop) · [Try the notes skill and MCP fixture in a VM](../pluto/vm/README.md#try-the-notes-skill-and-mcp-fixture)
 
 ## Select a skill or tool in chat
 

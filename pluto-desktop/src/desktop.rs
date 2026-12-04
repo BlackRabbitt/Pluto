@@ -8,6 +8,8 @@ mod vm_files;
 #[cfg(unix)]
 mod vm_jobs;
 #[cfg(unix)]
+mod vm_packages;
+#[cfg(unix)]
 mod vm_schedule;
 #[cfg(unix)]
 mod vm_settings;
@@ -1203,7 +1205,7 @@ impl Desktop {
                 context.request_repaint();
             };
             let result = agent::chat(
-                config, history, thinking, selection, &cooldowns, &trace, emit,
+                config, history, thinking, selection, None, &cooldowns, &trace, emit,
             )
             .await;
             trace.record(
@@ -1834,6 +1836,7 @@ impl eframe::App for Desktop {
                     }
                 }
                 Event::Warning(warning) => self.connection_errors.push(warning),
+                Event::InstallPackage(_, _) => {}
                 Event::Approve(request, reply) => {
                     if request
                         .rule

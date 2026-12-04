@@ -4,7 +4,7 @@ use super::{
     vm_schedule::{ScheduleSnapshot, ScheduleUpdate, VmSchedule, schedule_response},
 };
 use anyhow::{Context, bail};
-use chrono::{DateTime, FixedOffset};
+use chrono::Local;
 use pluto::{
     api::{BackgroundJobs, GoalRun, GoalRunState, Request, Response},
     tools::valid_name,
@@ -13,6 +13,11 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+pub(super) enum JobChat {
+    Goal(String),
+    Run(String),
+}
 
 #[derive(Default)]
 pub(super) struct VmJobs {
@@ -69,13 +74,15 @@ impl VmJobs {
         runtime: &Runtime,
         instance: &str,
         ready: bool,
-    ) {
+        chat_idle: bool,
+        draft_empty: bool,
+    ) -> Option<JobChat> {
         self.poll();
         ui.heading("Background jobs");
         ui.label("Jobs keep running on this VM when you close Desktop.");
         if !ready {
             ui.label("Connect to the VM to manage its jobs.");
-            return;
+            return None;
         }
         ui.horizontal(|ui| {
             let loading = matches!(self.query, Lookup::Loading(_));
@@ -103,23 +110,20 @@ impl VmJobs {
                 ui.ctx().request_repaint_after(delay);
             }
         }
-        let Some(overview) = self.overview.as_ref() else {
-            return;
-        };
+        let overview = self.overview.as_ref()?;
 
         let goal_ids = overview.goal_ids.clone();
-        let vm_time = overview.vm_time;
-        if let Some(time) = vm_time {
+        if let Some(time) = overview.vm_time {
             ui.label(format!(
-                "VM local time · {}",
-                time.format("%Y-%m-%d %H:%M %:z")
+                "Local time · {}",
+                time.with_timezone(&Local).format("%Y-%m-%d %H:%M %:z")
             ));
         }
         ui.add_space(12.0);
-        self.goal_ui(ui, runtime, instance, &goal_ids, vm_time);
+        let goal_chat = self.goal_ui(ui, runtime, instance, &goal_ids, chat_idle && draft_empty);
         ui.add_space(16.0);
         ui.separator();
-        self.runs_ui(ui, runtime, instance);
+        goal_chat.or(self.runs_ui(ui, runtime, instance, chat_idle))
     }
 
     fn poll(&mut self) {
@@ -212,8 +216,8 @@ impl VmJobs {
         runtime: &Runtime,
         instance: &str,
         goal_ids: &[String],
-        vm_time: Option<DateTime<FixedOffset>>,
-    ) {
+        can_draft: bool,
+    ) -> Option<JobChat> {
         let busy = matches!(self.action, Lookup::Loading(_)) || self.schedule.is_busy();
         let mut choice = None;
         let mut new_goal = false;
@@ -283,6 +287,7 @@ impl VmJobs {
         let idle = !matches!(self.action, Lookup::Loading(_));
         let can_submit = idle && !id_taken && valid_name(&id) && !prompt.is_empty();
         let mut intent = None;
+        let mut open_goal = false;
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(can_submit && edited, egui::Button::new("Save goal"))
@@ -296,6 +301,14 @@ impl VmJobs {
             {
                 intent = Some(GoalIntent::RunNow);
             }
+            open_goal = ui
+                .add_enabled(
+                    !busy && can_draft && !prompt.is_empty(),
+                    egui::Button::new("Open goal in Chat"),
+                )
+                .on_hover_text("Start a new chat with this goal as a draft.")
+                .on_disabled_hover_text("Enter a goal and finish any current chat draft or turn.")
+                .clicked();
         });
         if let Some(error) = &self.action_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -313,7 +326,7 @@ impl VmJobs {
         let schedule = ui
             .add_enabled_ui(idle, |ui| {
                 self.schedule
-                    .show(ui, runtime, instance, saved_id, can_submit, vm_time)
+                    .show(ui, runtime, instance, saved_id, can_submit)
             })
             .inner;
         if let Some(intent) = intent.or_else(|| schedule.map(GoalIntent::Schedule)) {
@@ -323,10 +336,18 @@ impl VmJobs {
                 ui.ctx(),
                 apply_goal(instance, id, prompt, edited, intent),
             );
+            return None;
         }
+        open_goal.then_some(JobChat::Goal(prompt))
     }
 
-    fn runs_ui(&mut self, ui: &mut egui::Ui, runtime: &Runtime, instance: &str) {
+    fn runs_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        runtime: &Runtime,
+        instance: &str,
+        chat_idle: bool,
+    ) -> Option<JobChat> {
         ui.heading("Recent runs");
         let runs = &self
             .overview
@@ -368,9 +389,10 @@ impl VmJobs {
             if self.selected.is_some() && self.query_error.is_none() {
                 ui.weak("Loading run…");
             }
-            return;
+            return None;
         };
         ui.separator();
+        let mut open_run = false;
         ui.horizontal_wrapped(|ui| {
             ui.strong(state_label(run.state));
             if ui.button("Copy run ID").clicked() {
@@ -386,7 +408,14 @@ impl VmJobs {
             {
                 selection = Some(run.run_id.clone());
             }
+            if !run.state.is_active() {
+                open_run = ui
+                    .add_enabled(chat_idle, egui::Button::new("Continue in Chat"))
+                    .on_disabled_hover_text("Wait for the current chat turn to finish.")
+                    .clicked();
+            }
         });
+        let chat = open_run.then(|| JobChat::Run(run.run_id.clone()));
         match (run.state, &run.outcome) {
             (GoalRunState::Complete, Some(answer)) => {
                 CommonMarkViewer::new().show(ui, &mut self.markdown, answer);
@@ -410,6 +439,7 @@ impl VmJobs {
                 Request::CancelGoalRun { run_id },
             );
         }
+        chat
     }
 
     fn start_action(
@@ -546,8 +576,9 @@ mod tests {
                     ..Default::default()
                 },
                 |context| {
-                    egui::CentralPanel::default()
-                        .show(context, |ui| page.show(ui, &runtime, "test-vm", true));
+                    egui::CentralPanel::default().show(context, |ui| {
+                        page.show(ui, &runtime, "test-vm", true, true, true);
+                    });
                 },
             )
         };
@@ -558,10 +589,22 @@ mod tests {
         };
         let active = render(&mut page);
         assert!(visible(&active, "Background jobs"));
-        assert!(visible(&active, "VM local time · 2026-11-28 14:30 +00:00"));
+        let local = page
+            .overview
+            .as_ref()
+            .unwrap()
+            .vm_time
+            .unwrap()
+            .with_timezone(&Local);
+        assert!(visible(
+            &active,
+            &format!("Local time · {}", local.format("%Y-%m-%d %H:%M %:z"))
+        ));
         assert!(visible(&active, "Run now in background"));
+        assert!(visible(&active, "Open goal in Chat"));
         assert!(visible(&active, "Schedule runs"));
         assert!(visible(&active, "Stop run"));
+        assert!(!visible(&active, "Continue in Chat"));
 
         let finished = page.detail.as_mut().context("Run details disappeared")?;
         let stale = finished.clone();
@@ -575,6 +618,7 @@ mod tests {
         }));
         let completed = render(&mut page);
         assert!(!visible(&completed, "Stop run"));
+        assert!(visible(&completed, "Continue in Chat"));
         assert!(visible(&completed, "Saved the weekly notes."));
         Ok(())
     }

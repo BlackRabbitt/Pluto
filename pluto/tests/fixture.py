@@ -95,6 +95,22 @@ def model(request):
             return tool_call(1, lookup, {})
         assert len(results) == 2 and "fixture lookup succeeded" in results[1]
         return {"choices": [{"message": {"content": "Global approval fixture passed"}}]}
+    if request["model"] == "package-install-fixture":
+        name = "install_vm_package"
+        prompt = next(item["content"] for item in request["messages"] if item["role"] == "user")
+        names = [tool["function"]["name"] for tool in request["tools"]]
+        if prompt == "Disabled":
+            assert name not in names
+            return {"choices": [{"message": {"content": "Package installer disabled"}}]}
+        assert name in names
+        results = [item["content"] for item in request["messages"] if item["role"] == "tool"]
+        if not results:
+            return tool_call(0, name, {"package": "tree"})
+        assert results[0] == prompt
+        if len(results) == 1:
+            return tool_call(1, name, {"package": "tree"})
+        assert "Already requested tree this turn" in results[1]
+        return {"choices": [{"message": {"content": "Resumed after package result"}}]}
     if request["model"].startswith("tool-limit-"):
         limit = 128
         if len(request["messages"]) >= 4 and request["messages"][3]["content"] == "Continue":

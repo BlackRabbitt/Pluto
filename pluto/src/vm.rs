@@ -4,12 +4,13 @@ use anyhow::{Context, Result, bail, ensure};
 use pluto::{
     agent::{self, ApprovalDecision, Event, ModelPhase, ToolPhase, TurnSelection},
     api::{
-        ApprovalScope, ChatActivityUpdate, ChatSummary, ChatUpdate, Request, Response,
-        read_message, write_message,
+        ApprovalScope, ChatActivityUpdate, ChatSummary, ChatUpdate, GoalRunState, Request,
+        Response, read_message, write_message,
     },
     diagnostics::{self, LogSender, Trace},
     history::{ChatEntry, ChatHistory, ChatStore},
     model_fallback::ModelCooldowns,
+    packages::PackageOutcome,
     providers::{Provider, ThinkingSetting},
     tools::{ApprovalRequest, ApprovalRule, Config, ToolSet},
 };
@@ -79,23 +80,29 @@ pub fn connect(socket: PathBuf) -> Result<()> {
     result
 }
 
-pub fn submit_scheduled_goal(socket: PathBuf, goal_id: &OsStr, due: Option<&OsStr>) -> Result<()> {
+pub fn submit_scheduled_goal(
+    socket: PathBuf,
+    goal_id: &OsStr,
+    trigger: Option<&OsStr>,
+) -> Result<()> {
     let goal_id = goal_id
         .to_str()
         .context("Goal ID must be UTF-8")?
         .to_owned();
     let now = chrono::Utc::now().timestamp();
-    let request = if let Some(due) = due {
-        let due: i64 = due.to_str().context("Invalid one-time schedule")?.parse()?;
-        if due > now {
-            return Ok(());
+    let request = match trigger {
+        Some(trigger) if trigger == "recurring" => Request::FireRecurringGoal { goal_id },
+        Some(due) => {
+            let due: i64 = due.to_str().context("Invalid one-time schedule")?.parse()?;
+            if due > now {
+                return Ok(());
+            }
+            Request::FireOneTimeGoal { goal_id, due }
         }
-        Request::FireOneTimeGoal { goal_id, due }
-    } else {
-        Request::SubmitGoal {
+        None => Request::SubmitGoal {
             goal_id,
             scheduled_minute: Some(now.div_euclid(60)),
-        }
+        },
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -111,7 +118,10 @@ pub fn submit_scheduled_goal(socket: PathBuf, goal_id: &OsStr, due: Option<&OsSt
                 let run = match read_message::<Response>(&mut input, MAX_REQUEST_BYTES).await? {
                     Some(Response::GoalRun(run)) => run,
                     Some(Response::Complete)
-                        if matches!(request, Request::FireOneTimeGoal { .. }) =>
+                        if matches!(
+                            request,
+                            Request::FireOneTimeGoal { .. } | Request::FireRecurringGoal { .. }
+                        ) =>
                     {
                         return Ok(());
                     }
@@ -257,6 +267,7 @@ impl Service {
             vec![("user".to_owned(), job.prompt.clone())],
             None,
             TurnSelection::default(),
+            None,
             &self.cooldowns,
             &trace,
             emit,
@@ -322,7 +333,7 @@ impl Service {
                     output,
                     &Response::GoalSchedule {
                         schedule,
-                        timezone: iana_time_zone::get_timezone().ok(),
+                        timezone: Some("UTC".into()),
                     },
                 )
                 .await;
@@ -334,13 +345,19 @@ impl Service {
                     output,
                     &Response::GoalSchedule {
                         schedule,
-                        timezone: iana_time_zone::get_timezone().ok(),
+                        timezone: Some("UTC".into()),
                     },
                 )
                 .await;
             }
             Request::FireOneTimeGoal { goal_id, due } => {
                 if let Some(run) = self.schedules.fire_once(&self.jobs, goal_id, due).await? {
+                    write_message(output, &Response::GoalRun(run)).await?;
+                }
+                return Ok(());
+            }
+            Request::FireRecurringGoal { goal_id } => {
+                if let Some(run) = self.schedules.fire_recurring(&self.jobs, goal_id).await? {
                     write_message(output, &Response::GoalRun(run)).await?;
                 }
                 return Ok(());
@@ -363,19 +380,55 @@ impl Service {
         };
         let mut selection = None;
         let mut thinking = None;
+        let mut timezone = None;
+        let mut desktop_packages = false;
         let store = ChatStore::beside(&self.settings);
         let (prompt, chat_id, use_latest) = match request {
             Request::History => (None, None, true),
             Request::OpenChat { chat_id } => (None, Some(chat_id), false),
-            Request::Send { prompt } => (Some(prompt), None, true),
+            Request::ContinueGoalRun { run_id } => {
+                let job = self.jobs.load_job(&run_id)?;
+                let mut history = ChatHistory::default();
+                history.push("user", job.prompt);
+                let status = match job.run.state {
+                    GoalRunState::Complete => None,
+                    GoalRunState::Failed => Some("The background run failed."),
+                    GoalRunState::Cancelled => Some("The background run was cancelled."),
+                    GoalRunState::Interrupted => Some("The background run was interrupted."),
+                    GoalRunState::Skipped => Some("The background run was skipped."),
+                    GoalRunState::Queued | GoalRunState::Running => {
+                        bail!("Wait for the background run to finish before continuing it in Chat")
+                    }
+                };
+                let result = match (status, job.run.outcome) {
+                    (None, outcome) => outcome.context("Run result is missing")?,
+                    (Some(status), None) => status.into(),
+                    (Some(status), Some(outcome)) => format!("{status}\n\n{outcome}"),
+                };
+                history.push("assistant", result);
+                let path = store.open_job_chat(&run_id, &history)?;
+                let id = ChatStore::chat_id(&path).context("Invalid background chat ID")?;
+                (None, Some(id.to_owned()), false)
+            }
+            Request::Send {
+                prompt,
+                timezone: zone,
+            } => {
+                timezone = zone;
+                (Some(prompt), None, true)
+            }
             Request::SendChat {
                 chat_id,
                 prompt,
                 selection: tools,
                 thinking: setting,
+                timezone: zone,
+                desktop_packages: packages,
             } => {
                 selection = tools;
                 thinking = setting;
+                timezone = zone;
+                desktop_packages = packages;
                 (Some(prompt), chat_id, false)
             }
             Request::MoveChat { chat_id, archive } => {
@@ -468,7 +521,9 @@ impl Service {
                     .collect();
                 return write_message(output, &Response::SavedApprovals { rules }).await;
             }
-            Request::Decision { .. } => bail!("No action is awaiting a decision"),
+            Request::Decision { .. } | Request::PackageResult { .. } => {
+                bail!("No action is awaiting a decision")
+            }
             Request::SaveGoal { .. }
             | Request::SubmitGoal { .. }
             | Request::GoalRun { .. }
@@ -477,7 +532,8 @@ impl Service {
             | Request::SavedGoal { .. }
             | Request::GoalSchedule { .. }
             | Request::SaveGoalSchedule { .. }
-            | Request::FireOneTimeGoal { .. } => {
+            | Request::FireOneTimeGoal { .. }
+            | Request::FireRecurringGoal { .. } => {
                 unreachable!("Goal requests are handled before chat")
             }
             Request::ModelSettings => {
@@ -570,7 +626,8 @@ impl Service {
             !path.is_some_and(|path| store.is_archived(path)),
             "Restore this chat before sending a message"
         );
-        let config = self.runtime_config()?;
+        let mut config = self.runtime_config()?;
+        config.desktop_packages = desktop_packages;
         config.model_connection()?;
         ensure!(
             !config
@@ -608,6 +665,7 @@ impl Service {
                 messages,
                 selection.unwrap_or_default(),
                 thinking,
+                timezone.and_then(|zone| zone.parse().ok()),
                 &trace,
                 input,
                 output,
@@ -647,6 +705,7 @@ impl Service {
         messages: Vec<(String, String)>,
         selection: TurnSelection,
         thinking: Option<ThinkingSetting>,
+        timezone: Option<chrono_tz::Tz>,
         trace: &Trace,
         input: &mut (impl AsyncBufRead + Unpin),
         output: &mut (impl AsyncWrite + Unpin),
@@ -660,6 +719,7 @@ impl Service {
             messages,
             thinking,
             selection,
+            timezone,
             &self.cooldowns,
             trace,
             emit,
@@ -706,6 +766,16 @@ impl Service {
                         let response = approval_response(id, &request, None);
                         decision = Some((id, Pending::Tool(request, reply)));
                         response
+                    }
+                    Event::InstallPackage(package, reply) => {
+                        let id = next_id;
+                        next_id += 1;
+                        decision = Some((id, Pending::Package(reply)));
+                        Response::PackageInstall {
+                            id,
+                            package,
+                            auto_approve: approvals.auto_approve_packages,
+                        }
                     }
                     Event::ModelRequestFailed(description, reply) => {
                         let id = next_id;
@@ -781,6 +851,20 @@ impl Service {
                 };
                 write_message(output, &response).await?;
             };
+            let Some((pending_id, pending)) = decision.take() else {
+                bail!("No action is awaiting a decision");
+            };
+            if let Pending::Package(reply) = pending {
+                let Some(Request::PackageResult { id, outcome }) = request else {
+                    bail!("Expected a package result from the connected client");
+                };
+                ensure!(
+                    id == pending_id,
+                    "Result does not match the pending package"
+                );
+                let _ = reply.send(outcome);
+                continue;
+            }
             let Some(Request::Decision {
                 id,
                 accept,
@@ -788,9 +872,6 @@ impl Service {
             }) = request
             else {
                 bail!("Expected a decision from the connected client");
-            };
-            let Some((pending_id, pending)) = decision.take() else {
-                bail!("No action is awaiting a decision");
             };
             ensure!(
                 id == pending_id,
@@ -839,6 +920,7 @@ impl Service {
                     let _ = reply.send(());
                 }
                 Pending::Retry(_) => {}
+                Pending::Package(_) => unreachable!(),
             }
         }
     }
@@ -856,4 +938,5 @@ fn approval_response(id: u64, request: &ApprovalRequest, error: Option<String>) 
 enum Pending {
     Tool(ApprovalRequest, oneshot::Sender<ApprovalDecision>),
     Retry(oneshot::Sender<()>),
+    Package(oneshot::Sender<PackageOutcome>),
 }

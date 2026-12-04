@@ -15,15 +15,20 @@ fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         [mode, socket] if mode == "--vm-connect" => vm::connect(socket.into()),
         #[cfg(unix)]
-        [mode, socket, goal_id, due @ ..]
-            if mode == "--vm-submit-scheduled-goal" && due.len() <= 1 =>
+        [mode, socket, goal_id, trigger @ ..]
+            if mode == "--vm-submit-scheduled-goal" && trigger.len() <= 1 =>
         {
             vm::submit_scheduled_goal(
                 socket.into(),
                 goal_id,
-                due.first().map(|value| value.as_os_str()),
+                trigger.first().map(|value| value.as_os_str()),
             )
         }
+        #[cfg(unix)]
+        [mode] if mode == "--vm-migrate-schedules" => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(vm_schedules::migrate_legacy_schedules()),
         #[cfg(unix)]
         [mode, executable, args @ ..] if mode == "--vm-run-tool" => vm::run_tool(executable, args),
         #[cfg(target_os = "linux")]

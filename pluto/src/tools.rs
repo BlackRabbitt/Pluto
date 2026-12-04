@@ -32,6 +32,7 @@ pub struct Config {
     pub model_fallbacks: crate::model_fallback::FallbackSettings,
     pub workspace: PathBuf,
     pub auto_approve_tools: bool,
+    pub auto_approve_packages: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub terminal_approvals: Vec<TerminalApproval>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -40,6 +41,8 @@ pub struct Config {
     pub mcp: BTreeMap<String, Mcp>,
     #[serde(skip)]
     pub vm_tools: bool,
+    #[serde(skip)]
+    pub desktop_packages: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -117,6 +120,8 @@ pub struct VmSettings {
     pub skills: BTreeMap<String, Skill>,
     pub mcp: BTreeMap<String, Mcp>,
     pub auto_approve_tools: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_approve_packages: Option<bool>,
 }
 
 impl From<Config> for VmSettings {
@@ -127,6 +132,7 @@ impl From<Config> for VmSettings {
             skills: config.skills,
             mcp: config.mcp,
             auto_approve_tools: config.auto_approve_tools,
+            auto_approve_packages: Some(config.auto_approve_packages),
         }
     }
 }
@@ -245,11 +251,13 @@ impl Default for Config {
             model_fallbacks: Default::default(),
             workspace: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             auto_approve_tools: false,
+            auto_approve_packages: false,
             terminal_approvals: Vec::new(),
             mcp_approvals: Vec::new(),
             skills: BTreeMap::new(),
             mcp: BTreeMap::new(),
             vm_tools: false,
+            desktop_packages: false,
         }
     }
 }
@@ -423,6 +431,9 @@ impl Config {
         if previous.model_fallbacks.is_none() && settings.model_fallbacks.is_none() {
             current.model_fallbacks = None;
         }
+        if previous.auto_approve_packages.is_none() && settings.auto_approve_packages.is_none() {
+            current.auto_approve_packages = None;
+        }
         ensure!(
             current == *previous,
             "VM settings changed. Reload them before saving."
@@ -487,6 +498,11 @@ impl Config {
                 "auto_approve_tools".into(),
                 settings.auto_approve_tools.into(),
             );
+        }
+        if let Some(enabled) = settings.auto_approve_packages
+            && settings.auto_approve_packages != previous.auto_approve_packages
+        {
+            table.insert("auto_approve_packages".into(), enabled.into());
         }
         Self::write_settings(path, &toml::to_string_pretty(&table)?)
     }
@@ -1033,10 +1049,20 @@ impl<'a> ToolSet<'a> {
                 "required":["command","args"],"additionalProperties":false
             }),
         )];
+        if self.config.vm_tools && self.config.desktop_packages {
+            tools.push(function(
+                crate::packages::INSTALL_TOOL,
+                "Request installation of one Alpine package required for the task in the current Pluto VM. Provide its exact repository package name. Use the result before continuing, and check that any executable you need is available before relying on it. If skipped or failed, report the outcome or use an available alternative.",
+                json!({
+                    "type":"object","properties":{"package":{"type":"string"}},
+                    "required":["package"],"additionalProperties":false
+                }),
+            ));
+        }
         if !self.config.skills.is_empty() {
             tools.push(function(
                 "load_skill",
-                "Read the instructions of an installed skill by its catalog name.",
+                "Read the instructions and installed directory of a skill by its catalog name.",
                 json!({
                     "type":"object","properties":{"name":{"type":"string"}},
                     "required":["name"],"additionalProperties":false
@@ -1157,6 +1183,13 @@ impl<'a> ToolSet<'a> {
     pub fn activity(&self, name: &str, args: &Value) -> ToolActivity {
         match name {
             "terminal" => terminal_activity(args),
+            crate::packages::INSTALL_TOOL => ToolActivity {
+                name: "VM package installation".into(),
+                action: args["package"]
+                    .as_str()
+                    .filter(|name| crate::packages::valid_package_name(name))
+                    .map(str::to_owned),
+            },
             "find_tools" => ToolActivity {
                 name: "MCP tool discovery".into(),
                 action: Some("Find a matching tool".into()),
@@ -1197,7 +1230,18 @@ impl<'a> ToolSet<'a> {
                     .skills
                     .get(name)
                     .context("Skill is not registered")?;
-                fs::read_to_string(&skill.path).context("Could not read the skill file")
+                let path = std::path::absolute(&skill.path)?;
+                let directory = path.parent().context("Skill directory is missing")?;
+                let instructions =
+                    if self.config.vm_tools && path.starts_with(&self.config.workspace) {
+                        read_vm_workspace_skill(&self.config.workspace, &path).await?
+                    } else {
+                        fs::read_to_string(&path).context("Could not read the skill file")?
+                    };
+                Ok(format!(
+                    "Skill directory: {}\nResolve paths to files bundled with this skill against that directory. Terminal commands start in the configured workspace.\n\n{instructions}",
+                    directory.display()
+                ))
             }
             _ => {
                 let Some(tool) = self.remote.get(name) else {
@@ -1250,6 +1294,28 @@ fn vm_command(executable: &str, workspace: &Path, launcher: &str) -> Command {
         executable,
     ]);
     command
+}
+
+async fn read_vm_workspace_skill(workspace: &Path, path: &Path) -> Result<String> {
+    // Workspace files can be replaced by terminal tools, so read them under the same account.
+    let output = timeout(
+        Duration::from_secs(10),
+        vm_command("/bin/sh", workspace, "--vm-run-tool")
+            .args(["-ec", "test -f \"$1\"; exec head -c 49152 -- \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("Reading the workspace skill timed out")?
+    .context("Could not read the workspace skill file")?;
+    ensure!(
+        output.status.success(),
+        "Could not read the workspace skill file: {}",
+        path.display()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 async fn run_process(
@@ -1366,6 +1432,7 @@ Skill instructions.
             let path = directory.join("tools.toml");
             fs::write(&path, "workspace = '/custom'\ncustom_value = 'preserve'\n")?;
             let initial = VmSettings::from(Config::load_from(&path)?);
+            assert_eq!(initial.auto_approve_packages, Some(false));
             let mut edited = initial.clone();
             edited.auto_approve_tools = true;
             edited.mcp.insert(
@@ -1384,6 +1451,7 @@ Skill instructions.
             assert!(Config::save_vm_settings(&path, &initial, &initial).is_err());
             let mut legacy = edited.clone();
             legacy.model_fallbacks = None;
+            legacy.auto_approve_packages = None;
             let mut legacy_update = legacy.clone();
             legacy_update.auto_approve_tools = false;
             Config::save_vm_settings(&path, &legacy, &legacy_update)?;
@@ -1392,6 +1460,13 @@ Skill instructions.
                     .model_fallbacks
                     .is_some()
             );
+            let initial = VmSettings::from(Config::load_from(&path)?);
+            let mut edited = initial.clone();
+            edited.auto_approve_packages = Some(true);
+            Config::save_vm_settings(&path, &initial, &edited)?;
+            let saved = Config::load_from(&path)?;
+            assert!(saved.auto_approve_packages);
+            assert!(!saved.auto_approve_tools);
             Ok(())
         })();
         fs::remove_dir_all(directory)?;

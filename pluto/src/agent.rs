@@ -1,10 +1,12 @@
 use crate::ASSISTANT_NAME;
 use crate::diagnostics::Trace;
 use crate::model_fallback::{FailedModels, ModelCooldowns, context_budget, retry_after};
+use crate::packages::{INSTALL_TOOL, PackageOutcome, valid_package_name};
 use crate::providers::{Connection, Provider, ThinkingSetting};
 use crate::tools::{ApprovalRequest, Config, McpToolId, ModelMode, ToolActivity, ToolSet};
 use anyhow::{Context, Result, ensure};
-use chrono::{Local, SecondsFormat};
+use chrono::{Local, SecondsFormat, Utc};
+use chrono_tz::Tz;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -76,6 +78,7 @@ pub enum Event {
     SkillLoaded(String),
     Warning(String),
     Approve(ApprovalRequest, oneshot::Sender<ApprovalDecision>),
+    InstallPackage(String, oneshot::Sender<PackageOutcome>),
     Usage {
         connection: Connection,
         model: String,
@@ -161,6 +164,7 @@ pub async fn chat(
     history: Vec<(String, String)>,
     thinking: Option<ThinkingSetting>,
     selection: TurnSelection,
+    client_timezone: Option<Tz>,
     cooldowns: &ModelCooldowns,
     trace: &Trace,
     emit: impl Fn(Event),
@@ -194,6 +198,7 @@ pub async fn chat(
         selected_aliases.iter().cloned().collect()
     };
     let mut definitions = tools.definitions(&active_mcp_tools);
+    let mut requested_packages = BTreeSet::new();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() < 10
@@ -238,7 +243,7 @@ pub async fn chat(
              Once you have enough information to answer, reply without requesting more tools.\n\n\
              {selection_prompt}\nAvailable skills (name — description):\n{catalog}"
     );
-    let timezone = local_timezone();
+    let system_timezone = local_timezone();
     let mut messages = vec![json!({"role": "system", "content": ""})];
     messages.extend(
         history
@@ -289,10 +294,16 @@ pub async fn chat(
         let response = loop {
             emit(Event::ModelRequest(phase));
             request_number += 1;
-            let now = Local::now();
-            let zone = timezone
-                .clone()
-                .unwrap_or_else(|| format!("UTC{}", now.format("%:z")));
+            let now = Utc::now();
+            let (now, zone) = if let Some(zone) = client_timezone {
+                (now.with_timezone(&zone).fixed_offset(), zone.name().into())
+            } else {
+                let now = now.with_timezone(&Local).fixed_offset();
+                let zone = system_timezone
+                    .clone()
+                    .unwrap_or_else(|| format!("UTC{}", now.format("%:z")));
+                (now, zone)
+            };
             let timestamp = now.to_rfc3339_opts(SecondsFormat::Secs, false);
             messages[0]["content"] = json!(format!(
                 "{system_prompt}{final_instructions}\n\nCurrent local date and time: {timestamp}\nLocal time zone: {zone}"
@@ -513,6 +524,9 @@ pub async fn chat(
             let arguments = serde_json::from_str::<Value>(raw);
             let activity = tools.activity(name, arguments.as_ref().unwrap_or(&Value::Null));
             let result = match arguments {
+                Ok(args) if name == INSTALL_TOOL && config.vm_tools && config.desktop_packages => {
+                    request_package(&args, &mut requested_packages, &emit).await
+                }
                 Ok(args) if args.is_object() && name == "find_tools" => {
                     emit(Event::tool(activity.clone(), ToolPhase::Running));
                     tools.find_tools(args, &mut newly_found)
@@ -593,7 +607,32 @@ pub async fn chat(
     }
 }
 
-fn local_timezone() -> Option<String> {
+async fn request_package(
+    args: &Value,
+    requested: &mut BTreeSet<String>,
+    emit: &impl Fn(Event),
+) -> Result<String> {
+    let package = args["package"]
+        .as_str()
+        .filter(|name| valid_package_name(name))
+        .context("Provide an exact Alpine repository package name")?;
+    ensure!(
+        args.as_object().is_some_and(|object| object.len() == 1),
+        "Provide only the package name"
+    );
+    ensure!(
+        requested.insert(package.to_owned()),
+        "Already requested {package} this turn. Use the previous result and continue."
+    );
+    let (reply, result) = oneshot::channel();
+    emit(Event::InstallPackage(package.to_owned(), reply));
+    Ok(result
+        .await
+        .context("Desktop package request ended")?
+        .message(package))
+}
+
+pub fn local_timezone() -> Option<String> {
     // On Unix, Chrono gives the process's TZ override priority over the system zone.
     if cfg!(unix)
         && let Some(zone) = std::env::var_os("TZ")

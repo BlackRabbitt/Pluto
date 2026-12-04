@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use pluto::{
     api::{BackgroundJobs, GoalRun, GoalRunState, GoalRunSummary},
+    history::valid_run_id,
     tools::valid_name,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -143,7 +144,7 @@ impl Jobs {
             goal_ids,
             runs,
             selected_run,
-            vm_time: Some(chrono::Local::now().fixed_offset()),
+            vm_time: Some(chrono::Utc::now().fixed_offset()),
         })
     }
 
@@ -268,7 +269,7 @@ impl Jobs {
             .map_err(|_| anyhow::anyhow!("Goal store lock poisoned"))
     }
 
-    fn load_job(&self, run_id: &str) -> Result<Job> {
+    pub fn load_job(&self, run_id: &str) -> Result<Job> {
         self.read_job(run_id)?.context("Goal run was not found")
     }
 
@@ -285,14 +286,7 @@ impl Jobs {
     }
 
     fn run_path(&self, run_id: &str) -> Result<PathBuf> {
-        ensure!(
-            !run_id.is_empty()
-                && run_id.len() <= 96
-                && run_id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
-            "Invalid run ID"
-        );
+        ensure!(valid_run_id(run_id), "Invalid run ID");
         Ok(self.directory.join("runs").join(format!("{run_id}.json")))
     }
 }

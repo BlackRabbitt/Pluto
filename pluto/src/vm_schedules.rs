@@ -1,6 +1,7 @@
 use crate::vm_jobs::Jobs;
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Local, TimeZone, Timelike, Utc, Weekday};
+use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc, Weekday};
+use chrono_tz::Tz;
 use pluto::api::{GoalRun, GoalSchedule};
 use std::{process::Stdio, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex, time::timeout};
@@ -59,12 +60,58 @@ impl Schedules {
         replace_crontab(&current, &updated).await?;
         Ok(Some(run))
     }
+
+    pub async fn fire_recurring(&self, jobs: &Jobs, goal_id: String) -> Result<Option<GoalRun>> {
+        let now = Utc::now();
+        let _edit = self.edit.lock().await;
+        let current = read_crontab().await?;
+        if !recurring_is_due(find_schedule(&current, &goal_id)?, now)? {
+            return Ok(None);
+        }
+        jobs.submit(goal_id, Some(now.timestamp().div_euclid(60)))
+            .map(Some)
+    }
+}
+
+pub async fn migrate_legacy_schedules() -> Result<()> {
+    let current = read_crontab().await?;
+    let timezone = iana_time_zone::get_timezone().ok().or_else(|| {
+        // Alpine uses UTC before a localtime file has been installed.
+        (!std::path::Path::new("/etc/localtime").exists()).then(|| "UTC".into())
+    });
+    let updated = migrate_legacy_entries(&current, timezone.as_deref())?;
+    replace_crontab(&current, &updated).await
+}
+
+fn migrate_legacy_entries(current: &str, timezone: Option<&str>) -> Result<String> {
+    let mut updated = String::new();
+    for line in current.split_inclusive('\n') {
+        let entry = line.trim_end_matches('\n');
+        if let Some((fields, goal_id)) = entry
+            .strip_suffix(MARKER)
+            .and_then(|line| line.split_once(COMMAND))
+            && pluto::tools::valid_name(goal_id)
+            && managed_entry(entry, goal_id) == Some(Entry::LegacyRecurring(fields))
+        {
+            let timezone =
+                timezone.context("Could not identify the VM time zone for existing schedules")?;
+            let timezone: Tz = timezone
+                .parse()
+                .context("Unsupported time zone for existing schedules")?;
+            parse_fields(fields, timezone.name())?;
+            write_recurring_entry(&mut updated, goal_id, fields, timezone.name());
+        } else {
+            updated.push_str(line);
+        }
+    }
+    Ok(updated)
 }
 
 #[derive(PartialEq, Eq)]
 enum Entry<'a> {
     Once(i64),
-    Recurring(&'a str),
+    Recurring { fields: &'a str, timezone: &'a str },
+    LegacyRecurring(&'a str),
 }
 
 fn find_schedule(crontab: &str, goal_id: &str) -> Result<Option<GoalSchedule>> {
@@ -72,13 +119,11 @@ fn find_schedule(crontab: &str, goal_id: &str) -> Result<Option<GoalSchedule>> {
         .lines()
         .find_map(|line| managed_entry(line, goal_id))
         .map(|entry| match entry {
-            Entry::Once(due) => {
-                let time = DateTime::from_timestamp(due, 0).context("Invalid one-time schedule")?;
-                Ok(GoalSchedule::Once {
-                    local_at: time.with_timezone(&Local).naive_local(),
-                })
-            }
-            Entry::Recurring(fields) => parse_fields(fields),
+            Entry::Once(due) => Ok(GoalSchedule::Once {
+                utc_at: DateTime::from_timestamp(due, 0).context("Invalid one-time schedule")?,
+            }),
+            Entry::Recurring { fields, timezone } => parse_fields(fields, timezone),
+            Entry::LegacyRecurring(fields) => parse_fields(fields, "UTC"),
         })
         .transpose()
 }
@@ -87,15 +132,22 @@ fn managed_entry<'a>(line: &'a str, goal_id: &str) -> Option<Entry<'a>> {
     if line.trim_start().starts_with('#') {
         return None;
     }
-    let (fields, arguments) = line.strip_suffix(MARKER)?.split_once(COMMAND)?;
-    if arguments == goal_id {
-        return Some(Entry::Recurring(fields));
+    let (command, metadata) = line.split_once(MARKER)?;
+    let (fields, arguments) = command.split_once(COMMAND)?;
+    if arguments == goal_id && metadata.is_empty() {
+        return Some(Entry::LegacyRecurring(fields));
     }
-    let (scheduled_id, due) = arguments.split_once(' ')?;
-    if scheduled_id == goal_id && fields == "* * * * *" {
-        return Some(Entry::Once(due.parse().ok()?));
+    let (scheduled_id, trigger) = arguments.split_once(' ')?;
+    if scheduled_id != goal_id || fields != "* * * * *" {
+        return None;
     }
-    None
+    if trigger == "recurring" {
+        let (fields, timezone) = metadata.strip_prefix(' ')?.rsplit_once(' ')?;
+        return Some(Entry::Recurring { fields, timezone });
+    }
+    metadata
+        .is_empty()
+        .then_some(Entry::Once(trigger.parse().ok()?))
 }
 
 fn one_time_is_due(crontab: &str, goal_id: &str, due: i64, now: i64) -> bool {
@@ -105,7 +157,26 @@ fn one_time_is_due(crontab: &str, goal_id: &str, due: i64, now: i64) -> bool {
             .any(|line| managed_entry(line, goal_id) == Some(Entry::Once(due)))
 }
 
-fn parse_fields(fields: &str) -> Result<GoalSchedule> {
+fn recurring_is_due(schedule: Option<GoalSchedule>, now: DateTime<Utc>) -> Result<bool> {
+    let Some(GoalSchedule::Recurring {
+        hour,
+        minute,
+        weekdays,
+        timezone,
+    }) = schedule
+    else {
+        return Ok(false);
+    };
+    let zone: Tz = timezone.parse().context("Invalid recurring time zone")?;
+    let local = now.with_timezone(&zone);
+    Ok(local.hour() == u32::from(hour)
+        && local.minute() == u32::from(minute)
+        && (weekdays.is_empty() || weekdays.contains(&local.weekday()))
+        // A repeated wall-clock minute fires on its first occurrence.
+        && zone.from_local_datetime(&local.naive_local()).earliest() == Some(local))
+}
+
+fn parse_fields(fields: &str, timezone: &str) -> Result<GoalSchedule> {
     let columns: Vec<_> = fields.split_whitespace().collect();
     let [minute, hour, "*", "*", days] = columns.as_slice() else {
         bail!("Invalid Pluto schedule in the VM crontab");
@@ -129,6 +200,7 @@ fn parse_fields(fields: &str) -> Result<GoalSchedule> {
         hour,
         minute,
         weekdays: normalize_days(weekdays),
+        timezone: timezone.into(),
     })
 }
 
@@ -154,24 +226,23 @@ fn edit_crontab(current: &str, goal_id: &str, schedule: Option<GoalSchedule>) ->
     // Insert managed entries first so manual SHELL or other settings keep their original scope.
     let mut updated = String::new();
     match schedule {
-        Some(GoalSchedule::Once { local_at }) => {
+        Some(GoalSchedule::Once { utc_at }) => {
             ensure!(
-                local_at.second() == 0 && local_at.nanosecond() == 0,
+                utc_at.second() == 0 && utc_at.nanosecond() == 0,
                 "Pick a whole minute for the schedule"
             );
-            let due = Local.from_local_datetime(&local_at).single().context(
-                "This VM local time is ambiguous or does not exist. Choose another time.",
-            )?;
-            ensure!(due > Local::now(), "Pick a VM local time in the future");
-            let due = due.timestamp();
+            ensure!(utc_at > Utc::now(), "Pick a time in the future");
+            let due = utc_at.timestamp();
             updated.push_str(&format!("* * * * *{COMMAND}{goal_id} {due}{MARKER}\n"));
         }
         Some(GoalSchedule::Recurring {
             hour,
             minute,
             weekdays,
+            timezone,
         }) => {
             validate_time(hour, minute)?;
+            let timezone: Tz = timezone.parse().context("Choose a valid IANA time zone")?;
             let weekdays = normalize_days(weekdays);
             let days = if weekdays.is_empty() {
                 "*".to_owned()
@@ -182,9 +253,8 @@ fn edit_crontab(current: &str, goal_id: &str, schedule: Option<GoalSchedule>) ->
                     .collect::<Vec<_>>()
                     .join(",")
             };
-            updated.push_str(&format!(
-                "{minute} {hour} * * {days}{COMMAND}{goal_id}{MARKER}\n"
-            ));
+            let fields = format!("{minute} {hour} * * {days}");
+            write_recurring_entry(&mut updated, goal_id, &fields, timezone.name());
         }
         None => {}
     }
@@ -194,6 +264,12 @@ fn edit_crontab(current: &str, goal_id: &str, schedule: Option<GoalSchedule>) ->
         }
     }
     Ok(updated)
+}
+
+fn write_recurring_entry(updated: &mut String, goal_id: &str, fields: &str, timezone: &str) {
+    updated.push_str(&format!(
+        "* * * * *{COMMAND}{goal_id} recurring{MARKER} {fields} {timezone}\n"
+    ));
 }
 
 async fn replace_crontab(current: &str, updated: &str) -> Result<()> {
@@ -268,12 +344,14 @@ mod tests {
             hour: 9,
             minute: 15,
             weekdays: vec![Weekday::Fri, Weekday::Mon, Weekday::Fri],
+            timezone: "Europe/Berlin".into(),
         };
         let installed = edit_crontab(&manual, "notes", Some(first))?;
         let canonical = GoalSchedule::Recurring {
             hour: 9,
             minute: 15,
             weekdays: vec![Weekday::Mon, Weekday::Fri],
+            timezone: "Europe/Berlin".into(),
         };
         assert_eq!(find_schedule(&installed, "notes")?, Some(canonical));
         assert!(installed.ends_with(&manual));
@@ -282,6 +360,7 @@ mod tests {
             hour: 8,
             minute: 0,
             weekdays: Vec::new(),
+            timezone: "UTC".into(),
         };
         let two_goals = edit_crontab(&installed, "another", Some(daily.clone()))?;
         let edited = edit_crontab(&two_goals, "notes", Some(daily.clone()))?;
@@ -298,7 +377,8 @@ mod tests {
                 Some(GoalSchedule::Recurring {
                     hour: 24,
                     minute: 0,
-                    weekdays: Vec::new()
+                    weekdays: Vec::new(),
+                    timezone: "UTC".into(),
                 }),
             )
             .is_err()
@@ -308,17 +388,14 @@ mod tests {
 
     #[test]
     fn one_time_schedule_is_due_once_and_replaces_its_recurring_entry() -> Result<()> {
-        let local_at = Local::now()
+        let utc_at = Utc::now()
             .date_naive()
             .succ_opt()
             .unwrap()
             .and_hms_opt(12, 0, 0)
-            .unwrap();
-        let due = Local
-            .from_local_datetime(&local_at)
-            .single()
-            .context("Invalid fixture date")?
-            .timestamp();
+            .unwrap()
+            .and_utc();
+        let due = utc_at.timestamp();
         let recurring = edit_crontab(
             "# manual\n",
             "notes",
@@ -326,12 +403,13 @@ mod tests {
                 hour: 8,
                 minute: 0,
                 weekdays: Vec::new(),
+                timezone: "UTC".into(),
             }),
         )?;
-        let pending = edit_crontab(&recurring, "notes", Some(GoalSchedule::Once { local_at }))?;
+        let pending = edit_crontab(&recurring, "notes", Some(GoalSchedule::Once { utc_at }))?;
         assert_eq!(
             find_schedule(&pending, "notes")?,
-            Some(GoalSchedule::Once { local_at })
+            Some(GoalSchedule::Once { utc_at })
         );
         assert!(!one_time_is_due(&pending, "notes", due, due - 1));
         assert!(one_time_is_due(&pending, "notes", due, due + 3600));
@@ -339,6 +417,57 @@ mod tests {
         let consumed = edit_crontab(&pending, "notes", None)?;
         assert_eq!(consumed, "# manual\n");
         assert!(!one_time_is_due(&consumed, "notes", due, due + 3600));
+        Ok(())
+    }
+
+    #[test]
+    fn recurring_schedule_follows_its_zone_and_fires_once_in_a_repeated_hour() -> Result<()> {
+        let schedule = |hour, minute, weekdays| {
+            Some(GoalSchedule::Recurring {
+                hour,
+                minute,
+                weekdays,
+                timezone: "Europe/Berlin".into(),
+            })
+        };
+        for (now, hour, minute, day, due) in [
+            ("2026-01-05T08:00:00Z", 9, 0, Weekday::Mon, true),
+            ("2026-07-06T07:00:00Z", 9, 0, Weekday::Mon, true),
+            ("2026-07-05T22:30:00Z", 0, 30, Weekday::Mon, true),
+            ("2026-03-29T01:30:00Z", 2, 30, Weekday::Sun, false),
+            ("2026-10-25T00:30:00Z", 2, 30, Weekday::Sun, true),
+            ("2026-10-25T01:30:00Z", 2, 30, Weekday::Sun, false),
+        ] {
+            assert_eq!(
+                recurring_is_due(schedule(hour, minute, vec![day]), now.parse()?)?,
+                due,
+                "{now}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_preserves_the_previous_zone_for_legacy_recurring_entries() -> Result<()> {
+        let preserved =
+            format!("# manual\n0 0 * * * /bin/true\n* * * * *{COMMAND}once 2000000000{MARKER}\n");
+        let legacy = format!("15 9 * * 1,5{COMMAND}notes{MARKER}\n{preserved}");
+        let updated = migrate_legacy_entries(&legacy, Some("Europe/Berlin"))?;
+        assert_eq!(
+            find_schedule(&legacy, "once")?,
+            find_schedule(&updated, "once")?
+        );
+        assert_eq!(
+            find_schedule(&updated, "notes")?,
+            Some(GoalSchedule::Recurring {
+                hour: 9,
+                minute: 15,
+                weekdays: vec![Weekday::Mon, Weekday::Fri],
+                timezone: "Europe/Berlin".into(),
+            })
+        );
+        assert!(updated.ends_with(&preserved));
+        assert_eq!(migrate_legacy_entries(&updated, Some("UTC"))?, updated);
         Ok(())
     }
 }

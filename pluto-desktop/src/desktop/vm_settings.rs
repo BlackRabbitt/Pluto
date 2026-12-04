@@ -6,13 +6,18 @@ use super::{
     settings_tabs::SettingsPage,
     vm_client::query_vm_api,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::bail;
 use pluto::{
     api::{Request, Response},
     tools::{ApprovalRule, Mcp, ModelMode, Skill, VmSettings},
 };
-use std::{fs::File, io::Read, path::PathBuf};
+use std::path::PathBuf;
 use tokio::runtime::Runtime;
+
+pub(super) enum VmSettingsAction {
+    Request(Request),
+    ImportSkill(PathBuf),
+}
 
 pub(super) struct VmSettingsForm {
     saved: VmSettings,
@@ -61,7 +66,7 @@ impl VmSettingsForm {
         instance: &str,
         approvals: &mut Lookup<Vec<ApprovalRule>>,
         supports_saved_approvals: bool,
-    ) -> Result<Option<Request>> {
+    ) -> Option<VmSettingsAction> {
         let mut request = None;
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -88,8 +93,8 @@ impl VmSettingsForm {
         match self.page {
             SettingsPage::Model => self.model_ui(ui, runtime, instance),
             SettingsPage::Skills => {
-                if let Some(skill) = self.skills_ui(ui)? {
-                    request = Some(skill);
+                if let Some(skill) = self.skills_ui(ui) {
+                    return Some(skill);
                 }
             }
             SettingsPage::Mcp => self.mcp_ui(ui, runtime, instance),
@@ -98,6 +103,12 @@ impl VmSettingsForm {
                     &mut self.draft.auto_approve_tools,
                     "Auto-approve tool calls (at your own risk)",
                 ).on_hover_text("After saving, new messages can run terminal commands and MCP tools without asking.");
+                if let Some(enabled) = &mut self.draft.auto_approve_packages {
+                    ui.checkbox(enabled, "Auto-approve package installs in VM chat")
+                        .on_hover_text("After saving, Pluto can install packages from this VM’s configured Alpine repositories during Desktop chats. Package installation runs as a VM administrator.");
+                } else {
+                    ui.weak("Update the Pluto VM service to enable package requests in chat.");
+                }
                 if supports_saved_approvals {
                     if matches!(approvals, Lookup::Idle) {
                         let instance = instance.to_owned();
@@ -131,7 +142,7 @@ impl VmSettingsForm {
                 }
             }
         }
-        Ok(request)
+        request.map(VmSettingsAction::Request)
     }
 
     fn model_ui(&mut self, ui: &mut egui::Ui, runtime: &Runtime, instance: &str) {
@@ -182,7 +193,7 @@ impl VmSettingsForm {
         ui.weak("/var/lib/pluto-workspace");
     }
 
-    fn skills_ui(&mut self, ui: &mut egui::Ui) -> Result<Option<Request>> {
+    fn skills_ui(&mut self, ui: &mut egui::Ui) -> Option<VmSettingsAction> {
         let mut remove = None;
         for (name, skill) in &self.draft.skills {
             ui.push_id(name, |ui| {
@@ -206,16 +217,19 @@ impl VmSettingsForm {
             ui.radio_value(&mut self.import_from_mac, true, "Import from Mac");
         });
         let (label, hint) = if self.import_from_mac {
-            ("File on Mac", "/Users/you/skills/example/SKILL.md")
+            (
+                "Skill folder or SKILL.md on Mac",
+                "/Users/you/skills/example",
+            )
         } else {
             (
                 "Skill path in VM",
-                "/var/lib/pluto-workspace/example/SKILL.md",
+                "/var/lib/pluto-workspace/skills/example/SKILL.md",
             )
         };
         field(ui, label, &mut self.skill_path, hint);
         if self.import_from_mac {
-            ui.weak("Imports SKILL.md. Put companion files and commands inside the VM.");
+            ui.weak("Copies the skill folder and its bundled files into the VM workspace.");
         }
         if ui
             .add_enabled(
@@ -225,17 +239,15 @@ impl VmSettingsForm {
             .clicked()
         {
             let path = self.skill_path.trim();
-            return Ok(Some(if self.import_from_mac {
-                Request::ImportSkill {
-                    text: read_local_skill(path)?,
-                }
+            return Some(if self.import_from_mac {
+                VmSettingsAction::ImportSkill(PathBuf::from(path))
             } else {
-                Request::InspectSkill {
+                VmSettingsAction::Request(Request::InspectSkill {
                     path: path.to_owned(),
-                }
-            }));
+                })
+            });
         }
-        Ok(None)
+        None
     }
 
     fn mcp_ui(&mut self, ui: &mut egui::Ui, runtime: &Runtime, instance: &str) {
@@ -274,31 +286,10 @@ impl VmSettingsForm {
     }
 }
 
-fn read_local_skill(path: &str) -> Result<String> {
-    let mut path = PathBuf::from(path);
-    if path.is_dir() {
-        path.push("SKILL.md");
-    }
-    ensure!(
-        path.file_name().is_some_and(|name| name == "SKILL.md"),
-        "Select a skill folder or SKILL.md"
-    );
-    ensure!(path.is_file(), "Could not find SKILL.md on the Mac");
-    let mut text = String::new();
-    File::open(&path)
-        .context("Could not open the skill on the Mac")?
-        .take(32 * 1024 + 1)
-        .read_to_string(&mut text)?;
-    ensure!(
-        text.len() <= 32 * 1024,
-        "Import supports SKILL.md files up to 32 KiB. Use a VM path for larger skills."
-    );
-    Ok(text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Result;
     use pluto::tools::Config;
 
     #[test]
@@ -319,8 +310,7 @@ mod tests {
         });
         let output = context.run(Default::default(), |context| {
             egui::CentralPanel::default().show(context, |ui| {
-                form.show(ui, &runtime, "pluto-test", &mut Lookup::Idle, false)
-                    .unwrap();
+                form.show(ui, &runtime, "pluto-test", &mut Lookup::Idle, false);
             });
         });
         for label in [

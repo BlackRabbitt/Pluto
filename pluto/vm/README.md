@@ -57,6 +57,10 @@ cargo run --locked --manifest-path pluto-desktop/Cargo.toml
 
 Desktop remembers the selected connection. Click **Connect** next to **Standalone** to switch back, or launch with `--vm INSTANCE` or `--standalone` for a one-time override.
 
+Open **Settings → Packages** to search the selected VM’s Alpine repositories. Select a result and click **Install**. The package is available as soon as installation finishes, without a VM restart.
+
+When Pluto requests a package during a Desktop VM chat, click **Install** or **Skip**. Skip applies to that package in the current chat session. To let Pluto install packages without asking in this VM, enable **Auto-approve package installs in VM chat** under **Settings → Approvals**, then click **Save settings**. The setting is off by default and independent of tool auto-approval. Chat package requests require an up-to-date Pluto VM service.
+
 Use **New chat** to start fresh, **Recent chats** to reopen a conversation, or **Archive chat** to move a conversation out of the recent list. Open it under **Archived chats** and click **Restore chat** to continue. Type `/` in the composer to select a skill or MCP tool for the next message.
 
 The VM saves each conversation after its first message. Chats share that VM’s workspace and settings. Update Pluto Desktop and the Pluto service to get the latest chat controls.
@@ -129,11 +133,13 @@ Connect to the instance you want to configure. In **Settings**, the instance nam
 | Section | What you can configure |
 | --- | --- |
 | **Model** | Local or OpenAI-compatible profile, server URL, model catalog, context limit, token environment variable, and hosted fallbacks. Discovery and fallback checks run inside the VM. |
-| **Skills** | Add a folder or `SKILL.md` using an absolute path in the VM. **Import from Mac** copies a portable `SKILL.md` up to 32 KiB. Put scripts and other companion files inside the VM separately. |
+| **Skills** | Add a folder or `SKILL.md` using an absolute path in the VM. **Import from Mac** copies the entire skill folder, including its bundled scripts, to `/var/lib/pluto-workspace/skills/<name>/`. Choose the folder or its `SKILL.md`, then click **Save settings** to register it. |
 | **MCP servers** | Add, edit, or remove local stdio commands and remote HTTP endpoints. Use **Test connection** on the form or **Test** beside a server to view its tools. Both tests run inside the VM. Install local commands and set token variables there. |
 | **Tool approvals** | Choose whether calls ask for approval in this VM. |
 
 Click **Save settings** to apply your changes on the next turn. The service reads its settings file for each turn, so saving doesn’t restart the VM. To use these controls with an older install, update both Pluto Desktop and the Pluto service.
+
+If you previously imported a skill as instructions only, import its original folder and save settings to register the workspace copy with its bundled files.
 
 In **Settings → VM runtime**, check the instance status, allocated vCPUs, and allocated memory. While the VM is running and Settings is open, Desktop samples Linux CPU and RAM usage about every three seconds. This shows usage inside the VM and excludes Mac processes such as a host model server. Use **Stop VM** or **Restart VM** while the VM is running, and **Start VM** when it is stopped. Use **Refresh status** to check changes made outside Desktop. Restarting or stopping can close a model tunnel to the Mac. Reopen the tunnel before chatting.
 
@@ -306,6 +312,7 @@ Run only the build command if you just need the binary. To update an existing ru
 | Import a file as `sales.csv` in the VM | `pluto/vm/vm import sales.csv sales.csv` |
 | Export a report Pluto wrote | `pluto/vm/vm export report.csv > report.csv` |
 | Upload a whole folder to the VM workspace | `pluto/vm/vm import --folder HOST_FOLDER WORKSPACE_PATH` |
+| Upload a skill folder to `skills/SKILL_NAME` | `pluto/vm/vm import --skill HOST_FOLDER SKILL_NAME`, then register it with **Path in VM** |
 | Download a workspace folder as a ZIP | `pluto/vm/vm export --folder WORKSPACE_PATH > HOST_ZIP` |
 | Stop the VM | `pluto/vm/vm stop` |
 
@@ -315,7 +322,15 @@ Setup copies earlier OpenRC settings to `/etc/conf.d/pluto` if that file is abse
 
 ## Name or rename a VM
 
-To create a new instance called `plutoVM`, enter that name under **New VM** in Desktop, or run `pluto/vm/vm create plutoVM` from the repository root. Both refuse an existing name. Each new instance gets its own disk, chat history, and model settings.
+To create a new instance called `plutoVM`, open **New VM** in Desktop and enter the name. You can set the vCPU count, RAM, and disk size before clicking **Create VM**. The defaults are 2 vCPUs, 512 MiB of RAM, and a 4 GiB disk.
+
+From the repository root, run `pluto/vm/vm create plutoVM` for the defaults, or pass resource overrides. The CLI takes RAM and disk sizes in GiB.
+
+```sh
+pluto/vm/vm create plutoVM --cpus=4 --memory=2 --disk=16
+```
+
+Both flows refuse an existing name. Each new instance gets its own disk, chat history, and model settings.
 
 To rename the existing `pluto` instance and keep its disk, finish any active turn and run these commands from the repository root.
 
@@ -452,13 +467,14 @@ limactl shell --tty=false --workdir=/ "$PLUTO_INSTANCE" sh -ec '
 | Read or save editable VM settings | `{"type":"vm_settings"}` or `{"type":"save_vm_settings","previous":{…},"settings":{…}}` |
 | Load a model catalog or check fallback metadata | `{"type":"list_models","mode":"local_only","profile":{…}}` or `{"type":"check_fallback_model","model":{…}}` |
 | Test MCP and list exposed tools | `{"type":"test_mcp","server":{…}}` |
-| Validate or import a skill | `{"type":"inspect_skill","path":"/path/in/vm/SKILL.md"}` or `{"type":"import_skill","text":"…"}` |
+| Validate a skill already in the VM | `{"type":"inspect_skill","path":"/path/in/vm/SKILL.md"}` |
+| Import only skill instructions through the API | `{"type":"import_skill","text":"…"}` |
 | Send to the latest conversation | `{"type":"send","prompt":"..."}` |
 | Answer an `approval` or `retry` event | `{"type":"decision","id":1,"accept":true}` with the event’s ID. Set `accept` to `false` to decline. |
 
 The service also accepts the earlier `picker_catalog` request and returns its original response type for existing clients.
 
-Keep the input stream open during a turn. The service sends history and progress events and finishes with `complete` or `error`. A history response includes the active `chat_id` when a chat exists. When you open a chat or start a turn, the response includes `chats` and `archived` summaries. `send_chat` also accepts optional `selection` and `thinking`. For a tool approval that includes a rule, a decision can include `"remember":"exact"` or `"remember":"other_operands"` when the command allows that scope. [API types](../src/api.rs)
+Keep the input stream open during a turn. The service sends history and progress events and finishes with `complete` or `error`. A history response includes the active `chat_id` when a chat exists. When you open a chat or start a turn, the response includes `chats` and `archived` summaries. `send_chat` also accepts optional `selection` and `thinking`. Both chat requests accept an optional IANA `timezone` for the model’s time context and use the VM’s clock when it is omitted. For a tool approval that includes a rule, a decision can include `"remember":"exact"` or `"remember":"other_operands"` when the command allows that scope. [API types](../src/api.rs)
 
 ## Background jobs
 
@@ -466,38 +482,19 @@ In Pluto Desktop, connect to the VM and open **Background jobs**. Choose **New r
 
 Select a run to see its latest status, result, and run ID. **Stop run** cancels a queued or running job. Actions that already completed can still have effects in the guest or a connected service. Desktop refreshes the list while the page is open. The VM keeps the runs and results on its disk, so reopening Desktop shows work started while you were away.
 
+Choose **Continue in Chat** on any finished run, including a scheduled run, to open a conversation with the original prompt and the result or final status. Opening the same run again returns to the same conversation. Choose **Open goal in Chat** to start a new draft from the goal editor.
+
 Each run executes one agent turn with the VM’s model and tool settings. Saved approval rules and **Auto-approve tool calls** apply. Calls requiring an interactive approval are declined. Two runs can execute concurrently per VM, and additional runs wait in the queue. After a service restart, queued runs are picked up again and previously active runs show **Interrupted**. Check those results and any tool effects before starting another run.
 
 ### Schedule a saved goal
 
 On **New run** or a saved goal, turn on **Schedule runs**. Choose **One time** and enter a date and time, or choose **Recurring** and pick the time and weekdays. Select all seven days for a daily run. **Save schedule** saves the goal and applies the schedule. Turn off **Schedule runs** and save to stop future starts. Each goal can have one Desktop-managed schedule.
 
-The page shows **VM local time** and its UTC offset. Enter schedules in that local time. BusyBox cron submits the saved goal through the same service used by **Run now in background**. Pluto installs its own entries in the `pluto-api` crontab and preserves existing manual entries. Update Desktop and the VM service together to use these controls. [Change the VM time zone](#change-the-vm-time-zone) · [Desktop updates](../../docs/installation.md#update-the-mac-app) · [VM updates](#update-pluto-vm) · [VM architecture](../../docs/architecture.md)
+The VM runs in UTC. Desktop shows timestamps on your Mac’s clock. A one-time schedule uses the Mac’s time zone when you enter it and keeps the selected instant when you travel. A recurring schedule saves the Mac’s named time zone when you create it and keeps the same wall-clock time in that zone. A recurring time skipped by a daylight-saving transition does not run that day. A repeated time runs on its first occurrence.
+
+BusyBox cron submits scheduled goals through the same service used by **Run now in background**. Pluto manages its own entries in the `pluto-api` crontab and preserves manual entries. An upgrade carries the previous guest time zone forward for existing Pluto recurring schedules and keeps existing one-time instants. Manual cron entries now use UTC. Update Desktop and the VM service together. [Desktop updates](../../docs/installation.md#update-the-mac-app) · [VM updates](#update-pluto-vm) · [VM architecture](../../docs/architecture.md)
 
 Recurring submissions for the same goal and UTC minute are deduplicated. If that goal is already queued or running, the occurrence shows **Skipped**. When the VM is off, recurring runs resume at the next scheduled time after boot. An overdue one-time run queues on the next cron tick after startup. Pluto removes its trigger after saving the run.
-
-### Change the VM time zone
-
-Let active chat turns and background runs finish before restarting the Pluto service. From the repository root on your Mac, set `PLUTO_INSTANCE` to your VM’s name and open a guest shell.
-
-```sh
-export PLUTO_INSTANCE=plutoVM
-export LIMA_HOME="${PLUTO_LIMA_HOME:-$HOME/.pluto-lima}"
-pluto/vm/vm start &&
-  limactl shell --workdir=/ "$PLUTO_INSTANCE"
-```
-
-In the guest, replace `Europe/Berlin` with your time zone. Install the zone data, set `/etc/localtime`, and restart cron and Pluto. [Alpine time zone setup](https://github.com/alpinelinux/alpine-conf/blob/master/setup-timezone.in)
-
-```sh
-sudo apk add tzdata &&
-  sudo ln -sfn /usr/share/zoneinfo/Europe/Berlin /etc/localtime &&
-  sudo rc-service crond restart &&
-  sudo rc-service pluto restart &&
-  date '+%Y-%m-%d %H:%M %Z %z'
-```
-
-Refresh **Background jobs** to check **VM local time**. Recurring schedules keep their clock time in the new zone. Existing one-time schedules keep the same instant and display it in the new zone.
 
 ### Run a saved goal through the API
 
@@ -510,15 +507,17 @@ printf '%s\n' '{"type":"submit_goal","goal_id":"notes"}' | pluto/vm/vm api
 
 The second request returns a `goal_run` event containing the queued run ID. Use `{"type":"goal_run","run_id":"…"}` for a single run, `{"type":"background_jobs"}` to list saved goal IDs and runs, `{"type":"saved_goal","goal_id":"notes"}` to read the saved prompt, or `{"type":"cancel_goal_run","run_id":"…"}` to stop a run. The job store lives under `/var/lib/pluto/autopilot`. [Foundation architecture](../../research/AUTONOMOUS_RESEARCH.md#implemented-alpine-foundation)
 
-Use `{"type":"goal_schedule","goal_id":"notes"}` to read a schedule and the VM time zone. This example schedules the goal at 09:00 on Mondays and Fridays.
+Use `{"type":"continue_goal_run","run_id":"…"}` to open a finished run as a chat. The request returns a `history` event with the chat ID for follow-up messages.
+
+Use `{"type":"goal_schedule","goal_id":"notes"}` to read a schedule and the VM time zone. This example schedules the goal at 09:00 Berlin time on Mondays and Fridays.
 
 ```json
-{"type":"save_goal_schedule","goal_id":"notes","schedule":{"hour":9,"minute":0,"weekdays":["Mon","Fri"]}}
+{"type":"save_goal_schedule","goal_id":"notes","schedule":{"hour":9,"minute":0,"weekdays":["Mon","Fri"],"timezone":"Europe/Berlin"}}
 ```
 
-Use an empty `weekdays` list for every day or set `schedule` to `null` to disable the managed schedule.
+Use an empty `weekdays` list for every day. The recurring `timezone` is an IANA name and defaults to UTC. Set `schedule` to `null` to disable the managed schedule.
 
-For a one-time schedule, use `{"local_at":"2030-05-20T09:00:00"}` as the `schedule` value, with a future date and time in the VM’s time zone. If that local time is ambiguous or skipped during a daylight-saving change, choose another time. The `background_jobs` response includes the VM’s current time and UTC offset in `vm_time`.
+For a one-time schedule, use a future UTC instant such as `{"utc_at":"2030-05-20T07:00:00Z"}` as the `schedule` value. The `background_jobs` response includes the VM’s current UTC time in `vm_time`.
 
 ## Verify
 

@@ -6,10 +6,11 @@ import subprocess
 import tempfile
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from zipfile import ZipFile
+from zoneinfo import ZoneInfo
 
 from fixture import Handler, tool_call
 
@@ -21,8 +22,22 @@ FOLLOWUP = "Which report did you save?"
 RECALL = "I saved vm-smoke-report.csv."
 NEW_PROMPT = "Start a separate conversation."
 NEW_ANSWER = "This chat started with an empty history."
+JOB_FOLLOWUP = "What did the background run report?"
+JOB_RECALL = "It reported that the chat started with an empty history."
 CANCEL_PROMPT = "Start the process cancellation fixture."
 CHILD_PID = "/var/lib/pluto-workspace/vm-smoke-child.pid"
+SKILL_NAME = "vm-smoke-skill"
+SKILL_DIR = f"/var/lib/pluto-workspace/skills/{SKILL_NAME}"
+
+REPORT_SCRIPT = """#!/bin/sh
+set -eu
+test "$(uname -s)" = Linux
+test "$(id -un)" = pluto-tool
+test ! -r /var/lib/pluto/tools.toml
+test ! -x /run/pluto
+awk -F, 'NR > 1 { total += $2 } END { printf "category,total\\nbooks,%d\\n", total }' vm-smoke.csv > vm-smoke-report.csv
+cat vm-smoke-report.csv
+"""
 
 MCP = """#!/bin/sh
 while IFS= read -r request; do
@@ -80,24 +95,30 @@ class Model(Handler):
             assert [message["content"] for message in messages[-3:]] == [PROMPT, ANSWER, FOLLOWUP]
             self.respond(response(RECALL))
             return
+        if latest == JOB_FOLLOWUP:
+            assert [message["content"] for message in messages[-3:]] == [NEW_PROMPT, NEW_ANSWER, JOB_FOLLOWUP]
+            self.respond(response(JOB_RECALL))
+            return
         assert latest == PROMPT
         pos = max(index for index, message in enumerate(messages) if message["role"] == "user")
+        clock = dict(line.split(": ", 1) for line in messages[0]["content"].splitlines()
+                     if line.startswith(("Current local date and time: ", "Local time zone: ")))
+        assert clock["Local time zone"] == "Europe/Berlin"
+        local_now = datetime.fromisoformat(clock["Current local date and time"])
+        berlin_now = datetime.now(ZoneInfo("Europe/Berlin"))
+        assert local_now.utcoffset() == berlin_now.utcoffset()
+        assert abs(local_now - berlin_now) < timedelta(minutes=1)
         assert "The user selected these MCP tools for this turn" in messages[0]["content"]
         skill = next(message for message in messages if message.get("tool_call_id") == "call_pluto_selected_skill_0")
-        assert "Summarize the report." in skill["content"]
+        installed = skill["content"].splitlines()[0].removeprefix("Skill directory: ")
+        assert installed == SKILL_DIR
+        assert "Run scripts/report.sh" in skill["content"]
         results = [message["content"] for message in messages[pos:]
                    if message["role"] == "tool" and message is not skill]
         if not results:
             self.respond(tool_call(0, "terminal", {
-                "command": "/bin/sh",
-                "args": ["-ec", """
-                    test "$(uname -s)" = Linux
-                    test "$(id -un)" = pluto-tool
-                    test ! -r /var/lib/pluto/tools.toml
-                    test ! -x /run/pluto
-                    awk -F, 'NR > 1 { total += $2 } END { printf "category,total\\nbooks,%d\\n", total }' vm-smoke.csv > vm-smoke-report.csv
-                    cat vm-smoke-report.csv
-                """],
+                "command": f"{installed}/scripts/report.sh",
+                "args": [],
             }))
             return
         terminal = json.loads(results[0])
@@ -205,21 +226,22 @@ def verify_goal_runs(suffix):
     manual = previous.stdout + "# Smoke test manual entry\n0 0 * * * /bin/true\n"
     try:
         guest(*crontab, "-", input=manual, text=True, check=True)
-        weekly = {"hour": 9, "minute": 15, "weekdays": ["Mon", "Fri"]}
+        weekly = {"hour": 9, "minute": 15, "weekdays": ["Mon", "Fri"], "timezone": "Europe/Berlin"}
         assert save_schedule(weekly) == weekly and schedule() == weekly
 
         guest_now = int(guest("date", "+%s", check=True, capture_output=True, text=True).stdout)
         jobs = first_response({"type": "background_jobs"}, "background_jobs")
         vm_time = datetime.fromisoformat(jobs["vm_time"])
-        assert vm_time.utcoffset() is not None and abs(vm_time.timestamp() - guest_now) < 15, jobs
+        assert vm_time.utcoffset() == timedelta(0) and abs(vm_time.timestamp() - guest_now) < 15, jobs
+        assert guest("date", "+%z", check=True, capture_output=True, text=True).stdout.strip() == "+0000"
         occurrence = (guest_now + 70) // 60
-        local_at = guest("date", "-d", f"@{occurrence * 60}", "+%Y-%m-%dT%H:%M:%S", check=True,
-                         capture_output=True, text=True).stdout.strip()
-        hour, minute = map(int, local_at[11:16].split(":"))
-        daily = {"hour": hour, "minute": minute, "weekdays": []}
+        utc_at = datetime.fromtimestamp(occurrence * 60, timezone.utc)
+        zone = ZoneInfo("Asia/Kathmandu")
+        local_at = utc_at.astimezone(zone)
+        daily = {"hour": local_at.hour, "minute": local_at.minute, "weekdays": [], "timezone": zone.key}
         assert save_schedule(daily) == daily and schedule() == daily
         run_id = f"cron-{goal_id}-{occurrence}"
-        one_time = {"local_at": local_at}
+        one_time = {"utc_at": utc_at.isoformat().replace("+00:00", "Z")}
         assert save_schedule(one_time, once_id) == one_time and schedule(once_id) == one_time
         once_run_id = f"once-{once_id}-{occurrence * 60}"
 
@@ -347,8 +369,20 @@ name = "vm-fixture"
         update = {"type": "save_model_settings", "previous": previous, "models": models}
         assert first_response(update)["models"] == models
         assert "Reload" in first_response(update, expected="error")["message"]
-        skill = first_response({"type": "import_skill", "text": "---\nname: vm-smoke-skill\ndescription: A portable test skill\n---\nSummarize the report.\n"}, expected="skill")
-        assert first_response({"type": "inspect_skill", "path": skill["skill"]["path"]}, expected="skill") == skill
+        bundle = directory / "report skill"
+        bundle.mkdir(mode=0o700)
+        instructions = bundle / "SKILL.md"
+        instructions.write_text(f"---\nname: {SKILL_NAME}\ndescription: Summarize the report\n---\nRun scripts/report.sh.\n")
+        instructions.chmod(0o600)
+        script = bundle / "scripts" / "report.sh"
+        script.parent.mkdir()
+        script.write_text(REPORT_SCRIPT)
+        script.chmod(0o700)
+        vm("import", "--skill", bundle, SKILL_NAME)
+        duplicate = subprocess.run([VM, "import", "--skill", bundle, SKILL_NAME], capture_output=True)
+        assert duplicate.returncode != 0
+        skill = first_response({"type": "inspect_skill", "path": f"{SKILL_DIR}/SKILL.md"}, expected="skill")
+        assert skill["name"] == SKILL_NAME and skill["skill"]["path"] == f"{SKILL_DIR}/SKILL.md"
         before = first_response({"type": "vm_settings"}, expected="vm_settings")["settings"]
         fallback = {"url": models["openai"]["url"], "model": "updated-vm-fixture",
                     "token_env": "", "context_limit": 0, "verified_tools": False, "free_open": True}
@@ -384,6 +418,7 @@ name = "vm-fixture"
                 updates = []
                 original_id, saved, _ = api({
                     "type": "send_chat", "chat_id": None, "prompt": PROMPT,
+                    "timezone": "Europe/Berlin",
                     "selection": {"skills": picker["skills"], "mcp": picker["tools"]},
                 }, (True, "exact", False), updates)
                 assert {"kind": "skill", "name": "vm-smoke-skill"} in updates, updates
@@ -438,17 +473,30 @@ name = "vm-fixture"
         assert report.stdout == REPORT, report.stdout
         declined = subprocess.run([VM, "export", "vm-smoke-declined"], capture_output=True)
         assert declined.returncode != 0
+        resume = {"type": "continue_goal_run", "run_id": goal_run["run_id"]}
+        run_chat = first_response(resume, "history")
+        run_chat_id = run_chat["chat_id"]
+        assert run_chat_id not in {None, original_id, new_id}
+        assert run_chat["history"]["messages"] == [["user", NEW_PROMPT], ["assistant", NEW_ANSWER]]
         with subprocess.Popen([VM, "forward-model", port]) as tunnel:
             try:
                 time.sleep(1)
                 assert tunnel.poll() is None, "Model tunnel exited"
                 continued_id, continued, _ = api({"type": "send_chat", "chat_id": original_id, "prompt": FOLLOWUP})
+                followup_id, followup, _ = api({"type": "send_chat", "chat_id": run_chat_id, "prompt": JOB_FOLLOWUP})
             finally:
                 if tunnel.poll() is None:
                     tunnel.terminate()
         assert continued_id == original_id and continued == saved + [["user", FOLLOWUP], ["assistant", RECALL]]
         assert api({"type": "open_chat", "chat_id": new_id})[:2] == (new_id, new_messages)
+        assert followup_id == run_chat_id
+        assert followup == run_chat["history"]["messages"] + [["user", JOB_FOLLOWUP], ["assistant", JOB_RECALL]]
+        first_response({"type": "move_chat", "chat_id": run_chat_id, "archive": True}, "history")
+        reopened = first_response(resume, "history")
+        assert reopened["chat_id"] == run_chat_id and reopened["history"]["messages"] == followup
+        assert run_chat_id in [chat["id"] for chat in reopened["archived"]]
         print("CSV report, tool picker, context updates, saved approvals, and archived chat persistence passed.", flush=True)
+        print("Scheduled run continued in Chat with its original prompt and result.", flush=True)
 
 
 if __name__ == "__main__":

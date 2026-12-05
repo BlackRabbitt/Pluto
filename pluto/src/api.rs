@@ -135,6 +135,8 @@ pub enum Response {
         id: u64,
         package: String,
         auto_approve: bool,
+        #[serde(default)]
+        timeout_seconds: u32,
     },
     History {
         history: ChatHistory,

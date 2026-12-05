@@ -12,7 +12,9 @@ Both modes use the same chat controls. Click **New chat** to start fresh, or use
 
 ## Long tool runs
 
-If a batch would exceed **128 tool calls** in a message, Pluto skips that batch and asks the model to summarize what it completed, where it stopped, and what to do next. The reply stays in the chat so you can ask Pluto to continue.
+Open **Settings → Limits** in standalone or VM mode to set tool-call budgets and execution deadlines. All fields default to **0**, which allows unlimited execution for that field. Save settings to apply them to subsequent requests.
+
+If a batch would exceed a configured per-message tool-call budget, Pluto skips that batch and asks the model to summarize what it completed, where it stopped, and what to do next. The reply stays in the chat so you can ask Pluto to continue.
 
 See [approvals and live activity](tools.md#approvals-and-live-activity) to follow a tool call or [diagnostics](troubleshooting.md#check-diagnostics) to inspect a saved turn.
 

@@ -174,9 +174,6 @@ async fn serve_api(state: PathBuf, socket: PathBuf) -> Result<()> {
         jobs: Jobs::open(state.join("autopilot"))?,
         schedules: Schedules::default(),
         cooldowns: ModelCooldowns::default(),
-        discovery: reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()?,
         conversation: Mutex::new(()),
         log,
     });
@@ -202,7 +199,6 @@ struct Service {
     jobs: Jobs,
     schedules: Schedules,
     cooldowns: ModelCooldowns,
-    discovery: reqwest::Client,
     conversation: Mutex<()>,
     log: LogSender,
 }
@@ -325,7 +321,8 @@ impl Service {
             }
             Request::GoalSchedule { goal_id } => {
                 self.jobs.goal(&goal_id)?;
-                let schedule = self.schedules.get(&goal_id).await?;
+                let seconds = Config::load_from(&self.settings)?.limits.vm_admin_seconds;
+                let schedule = self.schedules.get(&goal_id, seconds).await?;
                 return write_message(
                     output,
                     &Response::GoalSchedule {
@@ -337,7 +334,8 @@ impl Service {
             }
             Request::SaveGoalSchedule { goal_id, schedule } => {
                 self.jobs.goal(&goal_id)?;
-                let schedule = self.schedules.save(&goal_id, schedule).await?;
+                let seconds = Config::load_from(&self.settings)?.limits.vm_admin_seconds;
+                let schedule = self.schedules.save(&goal_id, schedule, seconds).await?;
                 return write_message(
                     output,
                     &Response::GoalSchedule {
@@ -348,13 +346,23 @@ impl Service {
                 .await;
             }
             Request::FireOneTimeGoal { goal_id, due } => {
-                if let Some(run) = self.schedules.fire_once(&self.jobs, goal_id, due).await? {
+                let seconds = Config::load_from(&self.settings)?.limits.vm_admin_seconds;
+                if let Some(run) = self
+                    .schedules
+                    .fire_once(&self.jobs, goal_id, due, seconds)
+                    .await?
+                {
                     write_message(output, &Response::GoalRun(run)).await?;
                 }
                 return Ok(());
             }
             Request::FireRecurringGoal { goal_id } => {
-                if let Some(run) = self.schedules.fire_recurring(&self.jobs, goal_id).await? {
+                let seconds = Config::load_from(&self.settings)?.limits.vm_admin_seconds;
+                if let Some(run) = self
+                    .schedules
+                    .fire_recurring(&self.jobs, goal_id, seconds)
+                    .await?
+                {
                     write_message(output, &Response::GoalRun(run)).await?;
                 }
                 return Ok(());
@@ -470,6 +478,7 @@ impl Service {
             }
             Request::ModelCapabilities => {
                 let config = Config::load_from(&self.settings)?;
+                let discovery = config.limits.model_client_builder().build()?;
                 let mode = config.models.mode;
                 let profile = config.models.profile(mode);
                 let model = profile.name.trim();
@@ -478,7 +487,7 @@ impl Service {
                     match connection.filter(|_| !model.is_empty()) {
                         Some(connection) => {
                             let provider = Some(connection.provider);
-                            match connection.capabilities(&self.discovery, model).await {
+                            match connection.capabilities(&discovery, model).await {
                                 Ok(caps) => (
                                     provider,
                                     caps.context_window,
@@ -556,18 +565,28 @@ impl Service {
                 return write_message(output, &Response::VmSettings { settings }).await;
             }
             Request::ListModels { mode, profile } => {
-                let names = profile.connection(mode)?.models(&self.discovery).await?;
+                let config = Config::load_from(&self.settings)?;
+                let discovery = config.limits.model_client_builder().build()?;
+                let names = profile.connection(mode)?.models(&discovery).await?;
                 return write_message(output, &Response::Models { names }).await;
             }
             Request::CheckFallbackModel { model } => {
+                let config = Config::load_from(&self.settings)?;
+                let discovery = config.limits.model_client_builder().build()?;
                 let metadata = model
                     .connection()?
-                    .fallback_metadata(&self.discovery, model.model.trim())
+                    .fallback_metadata(&discovery, model.model.trim())
                     .await?;
                 return write_message(output, &Response::FallbackModelMetadata { metadata }).await;
             }
             Request::TestMcp { server } => {
-                let names = server.test_vm_connection(Path::new(VM_WORKSPACE)).await?;
+                let config = Config::load_from(&self.settings)?;
+                let names = server
+                    .test_connection_at(
+                        Some(Path::new(VM_WORKSPACE)),
+                        config.limits.mcp_discovery_seconds,
+                    )
+                    .await?;
                 return write_message(output, &Response::McpTools { names }).await;
             }
             Request::InspectSkill { path } => {
@@ -719,6 +738,7 @@ impl Service {
             emit,
         );
         tokio::pin!(turn);
+        let package_timeout_seconds = config.limits.vm_admin_seconds;
         let mut approvals = config;
         let mut decision = None;
         let mut next_id = 1;
@@ -769,6 +789,7 @@ impl Service {
                             id,
                             package,
                             auto_approve: approvals.auto_approve_packages,
+                            timeout_seconds: package_timeout_seconds,
                         }
                     }
                     Event::ModelRequestFailed(description, reply) => {

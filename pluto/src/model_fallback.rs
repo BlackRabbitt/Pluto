@@ -11,7 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const MAX_FALLBACK_MODELS: usize = 4;
 pub type FailedModels = BTreeSet<(String, Option<String>)>;
 
 #[derive(Debug)]
@@ -52,10 +51,7 @@ impl FallbackModel {
 impl FallbackSettings {
     pub fn validate(&self) -> Result<()> {
         if self.enabled {
-            ensure!(
-                (1..=MAX_FALLBACK_MODELS).contains(&self.models.len()),
-                "Add one to {MAX_FALLBACK_MODELS} fallback models"
-            );
+            ensure!(!self.models.is_empty(), "Add at least one fallback model");
             for entry in &self.models {
                 entry.connection()?;
                 ensure!(
@@ -78,11 +74,16 @@ impl FallbackSettings {
         failed: &FailedModels,
         input_budget: u64,
         needs_tools: bool,
+        candidate_limit: usize,
     ) -> Option<(Connection, &str, u64)> {
         let candidates: Vec<_> = self
             .models
             .iter()
-            .take(MAX_FALLBACK_MODELS)
+            .take(if candidate_limit == 0 {
+                self.models.len()
+            } else {
+                candidate_limit
+            })
             .filter_map(|entry| {
                 let model = entry.model.trim();
                 if model.is_empty() || !entry.free_open {
@@ -107,20 +108,14 @@ impl FallbackSettings {
             {
                 &catalogs[previous].1
             } else {
-                let catalog = match tokio::time::timeout(
-                    Duration::from_secs(5),
-                    connection.fallback_catalog(client, &names),
-                )
-                .await
-                {
-                    Ok(Ok(catalog)) => Some(catalog),
-                    Ok(Err(error)) => {
+                let catalog = match connection.fallback_catalog(client, &names).await {
+                    Ok(catalog) => Some(catalog),
+                    Err(error) => {
                         if let Some(rate_limit) = error.downcast_ref::<CatalogRateLimit>() {
                             cooldowns.limit(connection, rate_limit.0);
                         }
                         None
                     }
-                    Err(_) => None,
                 };
                 let index = catalogs.len();
                 catalogs.push((connection.clone(), catalog));
@@ -157,15 +152,11 @@ impl ModelCooldowns {
     }
 
     pub fn limit(&self, connection: &Connection, duration: Duration) {
-        const MAX_COOLDOWNS: usize = 2 * MAX_FALLBACK_MODELS;
         let origin = connection.origin();
         let now = Instant::now();
         let until = now.checked_add(duration).unwrap_or(now + DEFAULT_COOLDOWN);
         let mut entries = self.0.lock().unwrap_or_else(|error| error.into_inner());
         entries.retain(|(key, expiry)| key != &origin && *expiry > now);
-        if entries.len() == MAX_COOLDOWNS {
-            entries.remove(0);
-        }
         entries.push((origin, until));
     }
 }

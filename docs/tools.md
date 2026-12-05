@@ -19,7 +19,7 @@ Type `/` at the start of the message box to pick a skill or MCP tool. Filter by 
 2. In **Settings → Skills**, enter the full path to a local skill directory or its `SKILL.md`. Choose **Add skill**, then **Save settings**. For GitHub skills, check out the files locally first.
 3. Ask Pluto for something the skill can do. When the skill loads, Chat shows its name. Terminal commands run noninteractively from the configured working directory with your account’s privileges.
 
-Pluto passes arguments directly to the executable. Pipes and redirects require an explicit shell command. The model receives the exit code and captured output. Pluto keeps up to 5,500 bytes from each terminal output stream.
+Pluto passes arguments directly to the executable. Pipes and redirects require an explicit shell command. The model receives the exit code and captured output. Use **Settings → Limits** to set a terminal deadline or cap the captured bytes per output stream.
 
 | What changed | What to do |
 | --- | --- |

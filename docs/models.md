@@ -45,7 +45,7 @@ llama-server -m /path/to/Qwen3.5-27B-Q4_K_M.gguf --jinja --ctx-size 32768 \
 
 The [FreeLLM registry](https://freellm.net/models/) lists free tiers across providers. Pick a free, openly licensed model and copy its provider's API base URL and exact model ID. Provider quotas and available models can change.
 
-Under **OpenAI-compatible model**, enable **Try other free models automatically** to add up to four backups in preference order. Use **Check model metadata** to see the provider's reported context limit and tool support. Supply verified values when the provider omits them. Confirm each backup is free and openly licensed, then save.
+Under **OpenAI-compatible model**, enable **Try other free models automatically** to add backups in preference order. **Settings → Limits** can cap how many entries Pluto considers. Use **Check model metadata** to see the provider's reported context limit and tool support. Supply verified values when the provider omits them. Confirm each backup is free and openly licensed, then save.
 
 Pluto honors `Retry-After` when an inference server returns HTTP 429. It checks estimated context fit and tool support before picking a cloud backup. Each switched model receives the current chat and tool results so Pluto can continue without repeating completed tools. Chat shows the selected destination.
 

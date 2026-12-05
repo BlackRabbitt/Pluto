@@ -1,7 +1,7 @@
 use super::{Lookup, egui, field};
 use anyhow::Result;
 use pluto::{
-    model_fallback::{FallbackModel, FallbackSettings, MAX_FALLBACK_MODELS},
+    model_fallback::{FallbackModel, FallbackSettings},
     providers::{Connection, FallbackMetadata, Provider},
     tools::{ModelMode, ModelProfile},
 };
@@ -265,7 +265,7 @@ pub(super) fn fallback_form(
         draft.models.remove(index);
         *check = None;
     }
-    if draft.models.len() < MAX_FALLBACK_MODELS && ui.small_button("Add fallback model").clicked() {
+    if ui.small_button("Add fallback model").clicked() {
         draft.models.push(Default::default());
     }
 }

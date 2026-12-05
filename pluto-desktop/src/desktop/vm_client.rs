@@ -509,10 +509,9 @@ impl VmUsage {
     }
 }
 
-async fn vm_usage(instance: String) -> Result<VmUsage> {
-    let output = tokio::time::timeout(
-        Duration::from_secs(5),
-        lima_command()?
+async fn vm_usage(instance: String, seconds: u32) -> Result<VmUsage> {
+    let output = pluto::tools::with_deadline(seconds, "Reading VM usage", async {
+        Ok(lima_command()?
             .args([
                 "shell",
                 "--tty=false",
@@ -522,10 +521,11 @@ async fn vm_usage(instance: String) -> Result<VmUsage> {
                 "-ec",
                 VM_USAGE_COMMAND,
             ])
-            .output(),
-    )
-    .await
-    .context("Timed out reading VM usage")??;
+            .kill_on_drop(true)
+            .output()
+            .await?)
+    })
+    .await?;
     ensure!(output.status.success(), "Could not read usage from the VM");
     VmUsage::parse(std::str::from_utf8(&output.stdout)?)
 }
@@ -538,7 +538,7 @@ struct VmUsageMonitor {
 }
 
 impl VmUsageMonitor {
-    fn show(&mut self, ui: &mut egui::Ui, runtime: &Runtime, instance: &str) {
+    fn show(&mut self, ui: &mut egui::Ui, runtime: &Runtime, instance: &str, seconds: u32) {
         self.sample.poll();
         if matches!(self.sample, Lookup::Complete(_))
             && let Lookup::Complete(result) = std::mem::take(&mut self.sample)
@@ -549,7 +549,7 @@ impl VmUsageMonitor {
         if matches!(self.sample, Lookup::Idle) && self.next_sample.is_none_or(|next| next <= now) {
             self.next_sample = Some(now + VM_USAGE_INTERVAL);
             self.sample
-                .start(runtime, ui.ctx(), vm_usage(instance.to_owned()));
+                .start(runtime, ui.ctx(), vm_usage(instance.to_owned(), seconds));
         }
         if matches!(self.sample, Lookup::Idle)
             && let Some(next) = self.next_sample
@@ -1225,8 +1225,19 @@ impl VmClient {
         self.runtime_ui(ui);
         let running =
             matches!(&self.resources, Lookup::Complete(Ok(info)) if info.status == "Running");
-        self.packages
-            .show(ui, &self.runtime, &self.instance, running, self.busy);
+        let limits = self
+            .settings_form
+            .as_ref()
+            .map(VmSettingsForm::saved_limits)
+            .unwrap_or_default();
+        self.packages.show(
+            ui,
+            &self.runtime,
+            &self.instance,
+            running,
+            self.busy,
+            limits,
+        );
         ui.separator();
         let action = ui
             .add_enabled_ui(self.ready && !self.busy, |ui| {
@@ -1317,7 +1328,11 @@ impl VmClient {
         if (!self.busy || self.ready)
             && matches!(&self.resources, Lookup::Complete(Ok(info)) if info.status == "Running")
         {
-            self.usage.show(ui, &self.runtime, &self.instance);
+            let seconds = self
+                .settings_form
+                .as_ref()
+                .map_or(0, |form| form.saved_limits().vm_admin_seconds);
+            self.usage.show(ui, &self.runtime, &self.instance, seconds);
         } else {
             self.usage = VmUsageMonitor::default();
         }
@@ -1653,6 +1668,7 @@ async fn exchange(
                 id,
                 package,
                 auto_approve,
+                timeout_seconds,
             } => {
                 ensure!(
                     matches!(
@@ -1680,7 +1696,7 @@ async fn exchange(
                     || async {
                         emit(ClientEvent::InstallingPackage(package.clone()))
                             .map_err(|_| anyhow::anyhow!("Client closed"))?;
-                        install_package(instance.to_owned(), package.clone()).await
+                        install_package(instance.to_owned(), package.clone(), timeout_seconds).await
                     },
                 ).await?;
                 if outcome == PackageOutcome::Skipped && skipped.insert(package.clone()) {

@@ -50,6 +50,10 @@ impl VmSettingsForm {
         self.page = page;
     }
 
+    pub(super) fn saved_limits(&self) -> pluto::tools::ExecutionLimits {
+        self.saved.limits.unwrap_or_default()
+    }
+
     pub(super) fn tool_counts(&self) -> (usize, usize) {
         (self.saved.skills.len(), self.saved.mcp.len())
     }
@@ -92,6 +96,14 @@ impl VmSettingsForm {
         self.page.tabs(ui);
         match self.page {
             SettingsPage::Model => self.model_ui(ui, runtime, instance),
+            SettingsPage::Limits => {
+                if let Some(limits) = &mut self.draft.limits {
+                    super::settings_tabs::limits_ui(ui, limits);
+                } else {
+                    ui.weak("Update the Pluto VM service to configure execution limits.");
+                }
+            }
+
             SettingsPage::Skills => {
                 if let Some(skill) = self.skills_ui(ui) {
                     return Some(skill);

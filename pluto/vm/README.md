@@ -210,6 +210,10 @@ printf '%s' "$MODEL_API_KEY" | pluto/vm/vm set-env MODEL_API_KEY
 
 In the model profile, set **Token environment variable** to `MODEL_API_KEY` (the `token_env` field in TOML). In a remote HTTP MCP profile, set **Bearer token environment variable** to the name you exported for that server. Several profiles in the same VM can reference the same variable.
 
+### Host-side Kokoro narration
+
+If your Boring Parents MCP gateway includes `kokoro__synthesize_narration`, use the existing HTTP gateway entry. Call it with short cues containing a unique ID, text, and a start time in seconds. Heart is the default voice. Save the returned WAV and cue manifest into the VM workflow folder while the Mac gateway is running.
+
 ### Local MCP and terminal tools
 
 Pluto starts local MCP servers and terminal commands with a clean environment under the `pluto-tool` account. A CLI installed inside the VM can use its own credential configuration. For a CLI that requires environment variables, use a launcher that loads the exports for that CLI.

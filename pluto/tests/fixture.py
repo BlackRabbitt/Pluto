@@ -111,6 +111,16 @@ def model(request):
             return tool_call(1, name, {"package": "tree"})
         assert "Already requested tree this turn" in results[1]
         return {"choices": [{"message": {"content": "Resumed after package result"}}]}
+    if request["model"] == "unlimited-tools-fixture":
+        results = [item for item in request["messages"] if item["role"] == "tool"]
+        if results:
+            assert len(results) == 129
+            return {"choices": [{"message": {"content": "129 tool calls completed"}}]}
+        reply = tool_call(0, "find_tools", {"query": "fixture"})
+        calls = reply["choices"][0]["message"]["tool_calls"]
+        for index in range(1, 129):
+            calls.extend(tool_call(index, "find_tools", {"query": "fixture"})["choices"][0]["message"]["tool_calls"])
+        return reply
     if request["model"].startswith("tool-limit-"):
         limit = 128
         if len(request["messages"]) >= 4 and request["messages"][3]["content"] == "Continue":
@@ -144,6 +154,30 @@ def model(request):
                   if count == limit else tool_call(count + 1, "find_tools", {"query": "fixture"}))
         reply["choices"][0]["message"]["tool_calls"].extend(second["choices"][0]["message"]["tool_calls"])
         return reply
+    if request["model"] in ("malformed-tool-fixture", "malformed-tool-repeat-fixture"):
+        messages = request["messages"]
+        results = [m for m in messages if m["role"] == "tool"]
+        calls = [c for m in messages for c in m.get("tool_calls", [])]
+        assert all(isinstance(json.loads(c["function"]["arguments"]), dict) for c in calls)
+        if not results:
+            response = tool_call("valid", "terminal", {"command": "printf", "args": ["%s", "valid"]})
+            batch = response["choices"][0]["message"]["tool_calls"]
+            malformed = tool_call("broken", "terminal", {})["choices"][0]["message"]["tool_calls"][0]
+            malformed["function"]["arguments"] = '{"command":'
+            batch.append(malformed)
+            batch.extend(tool_call("array", "terminal", [])["choices"][0]["message"]["tool_calls"])
+            return response
+        assert [c["id"] for c in calls] == [m["tool_call_id"] for m in results]
+        assert calls[0]["id"] == "call_valid"
+        assert json.loads(results[0]["content"])["stdout"] == "valid"
+        if len(results) == 1:
+            assert "Retry only the skipped actions" in system_prompt
+            if request["model"] == "malformed-tool-repeat-fixture":
+                return tool_call("repeat", "terminal", "still invalid")
+            return tool_call("repair", "terminal", {"command": "printf", "args": ["%s", "repaired"]})
+        assert "Retry only the skipped actions" not in system_prompt
+        assert len(results) == 2 and json.loads(results[1]["content"])["stdout"] == "repaired"
+        return {"choices": [{"message": {"content": "Recovered from malformed tool arguments"}}]}
     if request["model"] == "picked-mcp-fixture":
         names = [tool["function"]["name"] for tool in request["tools"]]
         visible = [name for name in names if name.startswith("mcp_")]

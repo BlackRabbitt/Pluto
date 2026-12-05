@@ -140,6 +140,49 @@ async fn desktop_vm_package_tool_resumes_without_retrying() -> Result<()> {
 }
 
 #[tokio::test]
+async fn chat_recovers_from_malformed_tool_arguments_without_replaying_them() -> Result<()> {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture.py");
+    let (_http, port) = http_fixture(&script).await?;
+    for (model, expected) in [
+        (
+            "malformed-tool-fixture",
+            "Recovered from malformed tool arguments",
+        ),
+        (
+            "malformed-tool-repeat-fixture",
+            "Pluto skipped a tool call because the model returned invalid arguments again.",
+        ),
+    ] {
+        let config = Config {
+            models: model_settings(
+                Provider::OpenAiCompatible,
+                format!("http://127.0.0.1:{port}/v1"),
+                model.into(),
+            ),
+            auto_approve_tools: true,
+            limits: pluto::tools::ExecutionLimits {
+                argument_retries: usize::from(model == "malformed-tool-repeat-fixture"),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let answer = agent::chat(
+            config,
+            vec![("user".into(), "Run the fixture".into())],
+            None,
+            TurnSelection::default(),
+            None,
+            &ModelCooldowns::default(),
+            &Trace::new(None, None),
+            |_| {},
+        )
+        .await?;
+        assert!(answer.starts_with(expected), "{answer}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn global_auto_approval_runs_and_tracks_terminal_and_mcp_calls() -> Result<()> {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture.py");
     let (_http, port) = http_fixture(&script).await?;
@@ -439,6 +482,37 @@ async fn model_modes_use_the_expected_fallback_order() -> Result<()> {
 }
 
 #[tokio::test]
+async fn chat_allows_old_tool_call_limits_to_be_exceeded_by_default() -> Result<()> {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture.py");
+    let (_http, port) = http_fixture(&script).await?;
+    let mut config = Config {
+        models: model_settings(
+            Provider::OpenAiCompatible,
+            format!("http://127.0.0.1:{port}/v1"),
+            "unlimited-tools-fixture".into(),
+        ),
+        ..Config::default()
+    };
+    let history = vec![("user".into(), "Run the fixture".into())];
+    let answer = chat(
+        config.clone(),
+        history.clone(),
+        None,
+        TurnSelection::default(),
+        |_| {},
+    )
+    .await?;
+    assert_eq!(answer, "129 tool calls completed");
+
+    config.limits.calls_per_batch = 16;
+    let error = chat(config, history, None, TurnSelection::default(), |_| {})
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("too many tools at once"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn chat_enforces_the_tool_call_limit() -> Result<()> {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture.py");
     let (_http, port) = http_fixture(&script).await?;
@@ -459,6 +533,10 @@ async fn chat_enforces_the_tool_call_limit() -> Result<()> {
                 format!("http://127.0.0.1:{port}/v1"),
                 model.into(),
             ),
+            limits: pluto::tools::ExecutionLimits {
+                calls_per_turn: 128,
+                ..Default::default()
+            },
             ..Config::default()
         };
         let calls = std::cell::Cell::new(0);

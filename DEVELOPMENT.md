@@ -43,7 +43,7 @@ To pin Rust for this checkout, run `rustup toolchain install 1.100.0` and `rustu
 
 | Task | Read first | Focused check |
 | --- | --- | --- |
-| Prompt, local clock, tool loop, or partial answer | [Harness](pluto/src/agent.rs) · `chat` | `chat_enforces_the_tool_call_limit` |
+| Prompt, local clock, or tool loop | [Harness](pluto/src/agent.rs) · `chat` | `chat_allows_old_tool_call_limits_to_be_exceeded_by_default` |
 | Model URLs, catalog, thinking, or context meter | [Providers](pluto/src/providers/mod.rs) · `Connection`, then the provider file. [Desktop UI](pluto-desktop/src/desktop.rs) · `chat_heading`, `context_usage_ui`. | `provider_metadata_controls_chat_reasoning` or `llama_template_can_expose` |
 | Model profiles and fallbacks | [Tools](pluto/src/tools.rs) · `ModelSettings`, `Config::load_from`. [Fallbacks](pluto/src/model_fallback.rs) · `FallbackSettings::pick`. [Desktop UI](pluto-desktop/src/desktop.rs) · `model_settings_ui`, `fallback_settings_ui`. | `model_settings_migrate_legacy_profiles`, `rate_limit_fallback_matches_metadata_and_reuses_tool_results`, or `model_modes_use_the_expected_fallback_order` |
 | Shared model form and discovery | [Model settings UI](pluto-desktop/src/desktop/model_settings.rs) · `ModelCatalog`, `fallback_form`. The [VM service](pluto/src/vm.rs) handles VM catalog and metadata requests. | `model_form_loads_catalog` and the [VM smoke test](pluto/vm/README.md#verify) |

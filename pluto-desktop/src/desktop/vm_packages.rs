@@ -56,9 +56,7 @@ impl VmPackages {
         instance: &str,
         running: bool,
         busy: bool,
-        limits: pluto::tools::ExecutionLimits,
     ) {
-        let seconds = limits.vm_admin_seconds;
         egui::CollapsingHeader::new("Packages").show(ui, |ui| {
             if !running {
                 ui.weak("The VM must be running to search for and install packages.");
@@ -91,7 +89,7 @@ impl VmPackages {
                 self.search.start(
                     runtime,
                     ui.ctx(),
-                    search_packages(instance.to_owned(), self.query.trim().to_owned(), seconds),
+                    search_packages(instance.to_owned(), self.query.trim().to_owned()),
                 );
             }
 
@@ -106,17 +104,12 @@ impl VmPackages {
                     ui.label("No matching packages.");
                 }
                 Lookup::Complete(Ok(names)) => {
-                    let shown = if limits.vm_package_matches == 0 {
-                        names.len()
-                    } else {
-                        names.len().min(limits.vm_package_matches)
-                    };
                     ui.add_enabled_ui(enabled, |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("package_results")
                             .max_height(160.0)
                             .show(ui, |ui| {
-                                for name in &names[..shown] {
+                                for name in names {
                                     if ui
                                         .selectable_label(
                                             self.selected.as_ref() == Some(name),
@@ -129,9 +122,6 @@ impl VmPackages {
                                 }
                             });
                     });
-                    if shown < names.len() {
-                        ui.weak(format!("Showing {shown} of {} matches", names.len()));
-                    }
                     if ui
                         .add_enabled(
                             enabled && self.selected.is_some(),
@@ -144,7 +134,7 @@ impl VmPackages {
                         self.installation.start(
                             runtime,
                             ui.ctx(),
-                            install_package(instance.to_owned(), package.clone(), seconds),
+                            install_package(instance.to_owned(), package.clone()),
                         );
                     }
                 }
@@ -179,12 +169,12 @@ impl VmPackages {
     }
 }
 
-async fn search_packages(instance: String, query: String, seconds: u32) -> Result<Vec<String>> {
+async fn search_packages(instance: String, query: String) -> Result<Vec<String>> {
     ensure!(
         valid_package_name(&query),
         "Enter a package name or part of one"
     );
-    let mut names = package_names(&instance, &query, "repositories", false, seconds).await?;
+    let mut names = package_names(&instance, &query, "repositories", false).await?;
     names.sort_unstable_by(|a, b| {
         b.eq_ignore_ascii_case(&query)
             .cmp(&a.eq_ignore_ascii_case(&query))
@@ -199,7 +189,6 @@ async fn package_names(
     query: &str,
     source: &str,
     exact: bool,
-    seconds: u32,
 ) -> Result<Vec<String>> {
     let mut arguments = vec![
         APK,
@@ -214,7 +203,7 @@ async fn package_names(
         arguments.push("--exact");
     }
     arguments.extend(["--", query]);
-    let output = guest_command(instance, &arguments, seconds).await?;
+    let output = guest_command(instance, &arguments).await?;
     let lines = std::str::from_utf8(&output.stdout)?;
     let query_folded = query.to_ascii_lowercase();
     let names = lines
@@ -240,20 +229,16 @@ async fn package_names(
     Ok(names)
 }
 
-pub(super) async fn install_package(
-    instance: String,
-    package: String,
-    seconds: u32,
-) -> Result<PackageOutcome> {
+pub(super) async fn install_package(instance: String, package: String) -> Result<PackageOutcome> {
     ensure!(
         valid_package_name(&package),
         "Expected an exact Alpine package name"
     );
-    if package_is_installed(&instance, &package, seconds).await? {
+    if package_is_installed(&instance, &package).await? {
         return Ok(PackageOutcome::AlreadyInstalled);
     }
     ensure!(
-        !package_names(&instance, &package, "repositories", true, seconds)
+        !package_names(&instance, &package, "repositories", true)
             .await
             .context("Could not read the VM’s package repositories")?
             .is_empty(),
@@ -273,7 +258,6 @@ pub(super) async fn install_package(
             "--",
             &package,
         ],
-        seconds,
     )
     .await
     .context("The VM did not confirm the package installation")?;
@@ -281,34 +265,29 @@ pub(super) async fn install_package(
         return Err(anyhow::anyhow!(command_error(&output))).context("apk add failed");
     }
     ensure!(
-        package_is_installed(&instance, &package, seconds).await?,
+        package_is_installed(&instance, &package).await?,
         "apk did not confirm that {package} is installed"
     );
     Ok(PackageOutcome::Installed)
 }
 
-async fn package_is_installed(instance: &str, package: &str, seconds: u32) -> Result<bool> {
-    Ok(
-        !package_names(instance, package, "installed", true, seconds)
-            .await
-            .context("Could not verify the VM’s installed packages")?
-            .is_empty(),
-    )
+async fn package_is_installed(instance: &str, package: &str) -> Result<bool> {
+    Ok(!package_names(instance, package, "installed", true)
+        .await
+        .context("Could not verify the VM’s installed packages")?
+        .is_empty())
 }
 
-async fn guest_command(instance: &str, arguments: &[&str], seconds: u32) -> Result<Output> {
+async fn guest_command(instance: &str, arguments: &[&str]) -> Result<Output> {
     // apk add treats a dotted operand as a local package file if it exists in the working directory.
     // Use procfs, whose entries cannot be created by a guest user or by a package.
-    pluto::tools::with_deadline(seconds, "VM package command", async {
-        lima_command()?
-            .args(["shell", "--tty=false", "--workdir=/proc", instance])
-            .args(arguments)
-            .kill_on_drop(true)
-            .output()
-            .await
-            .context("Could not run the VM package command")
-    })
-    .await
+    lima_command()?
+        .args(["shell", "--tty=false", "--workdir=/proc", instance])
+        .args(arguments)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("Could not run the VM package command")
 }
 
 fn command_error(output: &Output) -> String {
@@ -395,22 +374,22 @@ mod tests {
         let instance = std::env::var("PLUTO_PACKAGE_SMOKE_VM")?;
         let package = "tree".to_owned();
         let boot_id = ["/bin/cat", "/proc/sys/kernel/random/boot_id"];
-        let before = guest_command(&instance, &boot_id, 0).await?;
+        let before = guest_command(&instance, &boot_id).await?;
         assert!(before.status.success());
         assert!(
-            search_packages(instance.clone(), package.clone(), 0)
+            search_packages(instance.clone(), package.clone())
                 .await?
                 .contains(&package)
         );
         assert_eq!(
-            install_package(instance.clone(), package.clone(), 0).await?,
+            install_package(instance.clone(), package.clone()).await?,
             PackageOutcome::Installed
         );
         assert_eq!(
-            install_package(instance.clone(), package, 0).await?,
+            install_package(instance.clone(), package).await?,
             PackageOutcome::AlreadyInstalled
         );
-        let error = install_package(instance.clone(), "pluto-fixture-no-such-package".into(), 0)
+        let error = install_package(instance.clone(), "pluto-fixture-no-such-package".into())
             .await
             .unwrap_err();
         assert!(
@@ -418,7 +397,7 @@ mod tests {
                 .to_string()
                 .contains("was not found in the VM’s configured repositories")
         );
-        let after = guest_command(&instance, &boot_id, 0).await?;
+        let after = guest_command(&instance, &boot_id).await?;
         assert!(after.status.success());
         assert_eq!(before.stdout, after.stdout);
         Ok(())

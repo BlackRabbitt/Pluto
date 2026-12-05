@@ -150,7 +150,7 @@ async fn chat_recovers_from_malformed_tool_arguments_without_replaying_them() ->
         ),
         (
             "malformed-tool-repeat-fixture",
-            "Pluto skipped a tool call because the model returned invalid arguments again.",
+            "Recovered from malformed tool arguments",
         ),
     ] {
         let config = Config {
@@ -160,10 +160,6 @@ async fn chat_recovers_from_malformed_tool_arguments_without_replaying_them() ->
                 model.into(),
             ),
             auto_approve_tools: true,
-            limits: pluto::tools::ExecutionLimits {
-                argument_retries: usize::from(model == "malformed-tool-repeat-fixture"),
-                ..Default::default()
-            },
             ..Config::default()
         };
         let answer = agent::chat(
@@ -485,7 +481,7 @@ async fn model_modes_use_the_expected_fallback_order() -> Result<()> {
 async fn chat_allows_old_tool_call_limits_to_be_exceeded_by_default() -> Result<()> {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture.py");
     let (_http, port) = http_fixture(&script).await?;
-    let mut config = Config {
+    let config = Config {
         models: model_settings(
             Provider::OpenAiCompatible,
             format!("http://127.0.0.1:{port}/v1"),
@@ -494,137 +490,9 @@ async fn chat_allows_old_tool_call_limits_to_be_exceeded_by_default() -> Result<
         ..Config::default()
     };
     let history = vec![("user".into(), "Run the fixture".into())];
-    let answer = chat(
-        config.clone(),
-        history.clone(),
-        None,
-        TurnSelection::default(),
-        |_| {},
-    )
-    .await?;
+    let answer = chat(config, history, None, TurnSelection::default(), |_| {}).await?;
     assert_eq!(answer, "129 tool calls completed");
 
-    config.limits.calls_per_batch = 16;
-    let error = chat(config, history, None, TurnSelection::default(), |_| {})
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("too many tools at once"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn chat_enforces_the_tool_call_limit() -> Result<()> {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture.py");
-    let (_http, port) = http_fixture(&script).await?;
-    for (model, expected_answer) in [
-        ("tool-limit-fixture", "128 tool calls completed"),
-        (
-            "tool-limit-overflow-fixture",
-            "Summary of the 128 completed requests",
-        ),
-        (
-            "tool-limit-no-summary-fixture",
-            "The model did not return a summary",
-        ),
-    ] {
-        let config = Config {
-            models: model_settings(
-                Provider::OpenAiCompatible,
-                format!("http://127.0.0.1:{port}/v1"),
-                model.into(),
-            ),
-            limits: pluto::tools::ExecutionLimits {
-                calls_per_turn: 128,
-                ..Default::default()
-            },
-            ..Config::default()
-        };
-        let calls = std::cell::Cell::new(0);
-        let (log, entries) = std::sync::mpsc::sync_channel(1024);
-        let trace = Trace::new(Some(log), None);
-        let result = agent::chat(
-            config.clone(),
-            vec![("user".into(), "Run the fixture".into())],
-            None,
-            TurnSelection::default(),
-            None,
-            &ModelCooldowns::default(),
-            &trace,
-            |event| match event {
-                Event::Tool(tool)
-                    if tool.activity.name == "MCP tool discovery"
-                        && tool.phase == ToolPhase::Running =>
-                {
-                    calls.set(calls.get() + 1);
-                }
-                Event::Approve(..) => panic!("The skipped batch must not request approval"),
-                _ => {}
-            },
-        )
-        .await;
-        assert_eq!(calls.get(), 128);
-        let entries: Vec<Value> = entries
-            .try_iter()
-            .map(serde_json::to_value)
-            .collect::<Result<_, _>>()?;
-        assert_eq!(
-            entries
-                .iter()
-                .filter(|entry| entry["event"] == "tool_finished")
-                .count(),
-            128
-        );
-        assert!(
-            entries
-                .iter()
-                .all(|entry| !entry.to_string().contains("Run the fixture"))
-        );
-        let answer = result?;
-        assert!(answer.contains(expected_answer));
-        if model != "tool-limit-fixture" {
-            assert!(answer.contains("skipped the entire pending batch of 2 calls"));
-            assert!(answer.contains("`find_tools`, `terminal`"));
-            assert!(answer.contains("**Next step**"));
-        }
-        if model == "tool-limit-no-summary-fixture" {
-            assert!(!answer.contains("pending-marker"));
-        }
-        if model == "tool-limit-overflow-fixture" {
-            let follow_up = chat(
-                config,
-                vec![
-                    ("user".into(), "Run the fixture".into()),
-                    ("assistant".into(), answer),
-                    ("user".into(), "Continue".into()),
-                ],
-                None,
-                TurnSelection::default(),
-                |event| {
-                    if let Event::Approve(request, reply) = event {
-                        assert!(request.description.contains("pending-marker"));
-                        let _ = reply.send(ApprovalDecision::RunOnce);
-                    }
-                },
-            )
-            .await?;
-            assert_eq!(follow_up, "Resumed from the handoff");
-        }
-        let final_requests: Vec<_> = entries
-            .iter()
-            .filter(|entry| {
-                entry["event"] == "model_request" && entry["details"]["partial"] == true
-            })
-            .collect();
-        assert_eq!(
-            final_requests.len(),
-            usize::from(model != "tool-limit-fixture")
-        );
-        assert!(
-            final_requests
-                .iter()
-                .all(|entry| entry["details"]["tools_offered"] == 0)
-        );
-    }
     Ok(())
 }
 

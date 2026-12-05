@@ -17,20 +17,14 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    process::Command,
-    time::timeout,
-};
+use tokio::{io::AsyncReadExt, process::Command};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub models: ModelSettings,
     pub model_fallbacks: crate::model_fallback::FallbackSettings,
-    pub limits: ExecutionLimits,
     pub workspace: PathBuf,
     pub auto_approve_tools: bool,
     pub auto_approve_packages: bool,
@@ -44,50 +38,6 @@ pub struct Config {
     pub vm_tools: bool,
     #[serde(skip)]
     pub desktop_packages: bool,
-}
-
-/// Zero disables the corresponding limit.
-#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default)]
-pub struct ExecutionLimits {
-    pub terminal_seconds: u32,
-    pub model_seconds: u32,
-    pub mcp_discovery_seconds: u32,
-    pub mcp_call_seconds: u32,
-    pub skill_read_seconds: u32,
-    pub vm_admin_seconds: u32,
-    pub vm_package_matches: usize,
-    pub calls_per_turn: usize,
-    pub calls_per_batch: usize,
-    pub terminal_output_bytes: usize,
-    pub vm_skill_bytes: usize,
-    pub fallback_candidates: usize,
-    pub argument_retries: usize,
-}
-
-impl ExecutionLimits {
-    pub fn model_client_builder(self) -> reqwest::ClientBuilder {
-        let builder = reqwest::Client::builder();
-        if self.model_seconds == 0 {
-            builder
-        } else {
-            builder.timeout(Duration::from_secs(self.model_seconds.into()))
-        }
-    }
-}
-
-pub async fn with_deadline<T>(
-    seconds: u32,
-    operation: &str,
-    future: impl std::future::Future<Output = Result<T>>,
-) -> Result<T> {
-    if seconds == 0 {
-        return future.await;
-    }
-    let unit = if seconds == 1 { "second" } else { "seconds" };
-    timeout(Duration::from_secs(seconds.into()), future)
-        .await
-        .with_context(|| format!("{operation} timed out after {seconds} {unit}"))?
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -159,8 +109,6 @@ pub struct Skill {
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct VmSettings {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limits: Option<ExecutionLimits>,
     pub models: ModelSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_fallbacks: Option<crate::model_fallback::FallbackSettings>,
@@ -175,7 +123,6 @@ impl From<Config> for VmSettings {
     fn from(config: Config) -> Self {
         Self {
             models: config.models,
-            limits: Some(config.limits),
             model_fallbacks: Some(config.model_fallbacks),
             skills: config.skills,
             mcp: config.mcp,
@@ -296,7 +243,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             models: ModelSettings::default(),
-            limits: ExecutionLimits::default(),
             model_fallbacks: Default::default(),
             workspace: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             auto_approve_tools: false,
@@ -477,9 +423,6 @@ impl Config {
         let mut table = Self::read_settings(path)?;
         let current: Self = table.clone().try_into()?;
         let mut current = VmSettings::from(current);
-        if previous.limits.is_none() && settings.limits.is_none() {
-            current.limits = None;
-        }
         if previous.model_fallbacks.is_none() && settings.model_fallbacks.is_none() {
             current.model_fallbacks = None;
         }
@@ -490,10 +433,7 @@ impl Config {
             current == *previous,
             "VM settings changed. Reload them before saving."
         );
-        if settings.limits != previous.limits {
-            let limits = settings.limits.context("Missing execution limits")?;
-            table.insert("limits".into(), toml::Value::try_from(limits)?);
-        }
+        table.remove("limits");
         if settings.models != previous.models {
             settings.models.connection(settings.models.mode)?;
             ensure!(
@@ -689,30 +629,22 @@ impl Mcp {
     async fn discover(
         &self,
         workspace: Option<&Path>,
-        seconds: u32,
     ) -> Result<(RunningService<RoleClient, ()>, Vec<Tool>)> {
-        with_deadline(seconds, "MCP discovery", async {
-            let client = self.connect(workspace).await?;
-            let tools = client.list_all_tools().await?;
-            Ok((client, tools))
-        })
-        .await
+        let client = self.connect(workspace).await?;
+        let tools = client.list_all_tools().await?;
+        Ok((client, tools))
     }
 
     pub async fn test_connection(&self) -> Result<Vec<String>> {
-        self.test_connection_at(None, 0).await
+        self.test_connection_at(None).await
     }
 
     pub async fn test_vm_connection(&self, workspace: &Path) -> Result<Vec<String>> {
-        self.test_connection_at(Some(workspace), 0).await
+        self.test_connection_at(Some(workspace)).await
     }
 
-    pub async fn test_connection_at(
-        &self,
-        workspace: Option<&Path>,
-        seconds: u32,
-    ) -> Result<Vec<String>> {
-        let (_client, tools) = self.discover(workspace, seconds).await?;
+    pub async fn test_connection_at(&self, workspace: Option<&Path>) -> Result<Vec<String>> {
+        let (_client, tools) = self.discover(workspace).await?;
         Ok(tools
             .into_iter()
             .map(|tool| tool.name.into_owned())
@@ -996,9 +928,7 @@ impl<'a> ToolSet<'a> {
         for (name, entry) in &config.mcp {
             let (name, entry) = (name.clone(), entry.clone());
             let workspace = workspace.cloned();
-            let seconds = config.limits.mcp_discovery_seconds;
-            requests
-                .spawn(async move { (name, entry.discover(workspace.as_deref(), seconds).await) });
+            requests.spawn(async move { (name, entry.discover(workspace.as_deref()).await) });
         }
         let mut discovered = BTreeMap::new();
         while let Some(result) = requests.join_next().await {
@@ -1282,7 +1212,6 @@ impl<'a> ToolSet<'a> {
                     self.config.vm_tools,
                     &invocation.command,
                     &invocation.args,
-                    self.config.limits,
                 )
                 .await
             }
@@ -1297,8 +1226,7 @@ impl<'a> ToolSet<'a> {
                 let directory = path.parent().context("Skill directory is missing")?;
                 let instructions =
                     if self.config.vm_tools && path.starts_with(&self.config.workspace) {
-                        read_vm_workspace_skill(&self.config.workspace, &path, self.config.limits)
-                            .await?
+                        read_vm_workspace_skill(&self.config.workspace, &path).await?
                     } else {
                         fs::read_to_string(&path).context("Could not read the skill file")?
                     };
@@ -1315,39 +1243,11 @@ impl<'a> ToolSet<'a> {
                     name: tool.name.clone().into(),
                     arguments: args.as_object().cloned(),
                 };
-                let result =
-                    with_deadline(self.config.limits.mcp_call_seconds, "MCP call", async {
-                        Ok(self.servers[tool.server].call_tool(request).await?)
-                    })
-                    .await?;
+                let result = self.servers[tool.server].call_tool(request).await?;
                 Ok(serde_json::to_string(&result)?)
             }
         }
     }
-}
-
-async fn read_output(mut stream: impl AsyncRead + Unpin, limit: usize) -> std::io::Result<String> {
-    let mut chunk = [0; 4096];
-    let mut output = Vec::new();
-    let mut truncated = false;
-    loop {
-        let count = stream.read(&mut chunk).await?;
-        if count == 0 {
-            break;
-        }
-        let keep = if limit == 0 {
-            count
-        } else {
-            count.min(limit.saturating_sub(output.len()))
-        };
-        output.extend_from_slice(&chunk[..keep]);
-        truncated |= keep < count;
-    }
-    let mut text = String::from_utf8_lossy(&output).into_owned();
-    if truncated {
-        text.push_str("\n[Output truncated]");
-    }
-    Ok(text)
 }
 
 fn vm_command(executable: &str, workspace: &Path, launcher: &str) -> Command {
@@ -1364,33 +1264,16 @@ fn vm_command(executable: &str, workspace: &Path, launcher: &str) -> Command {
     command
 }
 
-async fn read_vm_workspace_skill(
-    workspace: &Path,
-    path: &Path,
-    limits: ExecutionLimits,
-) -> Result<String> {
+async fn read_vm_workspace_skill(workspace: &Path, path: &Path) -> Result<String> {
     // Workspace files can be replaced by terminal tools, so read them under the same account.
-    let command = if limits.vm_skill_bytes == 0 {
-        r#"test -f "$1"; exec cat -- "$1""#
-    } else {
-        r#"test -f "$1"; exec head -c "$2" -- "$1""#
-    };
-    let output = with_deadline(
-        limits.skill_read_seconds,
-        "Reading the workspace skill",
-        async {
-            Ok(vm_command("/bin/sh", workspace, "--vm-run-tool")
-                .args(["-ec", command, "sh"])
-                .arg(path)
-                .arg(limits.vm_skill_bytes.to_string())
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output()
-                .await
-                .context("Could not read the workspace skill file")?)
-        },
-    )
-    .await?;
+    let output = vm_command("/bin/sh", workspace, "--vm-run-tool")
+        .args(["-ec", r#"test -f "$1"; exec cat -- "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("Could not read the workspace skill file")?;
     ensure!(
         output.status.success(),
         "Could not read the workspace skill file: {}",
@@ -1404,7 +1287,6 @@ async fn run_process(
     vm_tools: bool,
     executable: &str,
     args: &[String],
-    limits: ExecutionLimits,
 ) -> Result<String> {
     let supervised = cfg!(target_os = "linux") && vm_tools;
     let mut command = if vm_tools {
@@ -1435,47 +1317,23 @@ async fn run_process(
     let _terminal_control = child.stdin.take();
     let stdout = child.stdout.take().context("Could not capture stdout")?;
     let stderr = child.stderr.take().context("Could not capture stderr")?;
-    let (status, stdout, stderr) =
-        with_deadline(limits.terminal_seconds, "Terminal command", async {
-            Ok(tokio::try_join!(
-                child.wait(),
-                read_output(stdout, limits.terminal_output_bytes),
-                read_output(stderr, limits.terminal_output_bytes),
-            )?)
-        })
-        .await?;
+    let mut stdout = stdout;
+    let mut stderr = stderr;
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let (status, _, _) = tokio::try_join!(
+        child.wait(),
+        stdout.read_to_end(&mut stdout_bytes),
+        stderr.read_to_end(&mut stderr_bytes),
+    )?;
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     Ok(json!({"exit_code":status.code(),"stdout":stdout,"stderr":stderr}).to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn terminal_limits_are_optional() -> Result<()> {
-        let workspace = env::current_dir()?;
-        let limits = ExecutionLimits::default();
-        let args = ["-c".into(), "sleep 1; printf completed".into()];
-        let result = run_process(&workspace, false, "/bin/sh", &args, limits).await?;
-        assert_eq!(
-            serde_json::from_str::<Value>(&result)?["stdout"],
-            "completed"
-        );
-
-        let args = ["-c".into(), "exec sleep 5".into()];
-        let limits = ExecutionLimits {
-            terminal_seconds: 1,
-            ..limits
-        };
-        let error = run_process(&workspace, false, "/bin/sh", &args, limits)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Terminal command timed out after 1 second"
-        );
-        Ok(())
-    }
 
     #[test]
     fn bm25_rewards_rare_terms_and_normalizes_document_length() {
@@ -1542,13 +1400,14 @@ Skill instructions.
         fs::create_dir(&directory)?;
         let result = (|| -> Result<()> {
             let path = directory.join("tools.toml");
-            fs::write(&path, "workspace = '/custom'\ncustom_value = 'preserve'\n")?;
+            fs::write(
+                &path,
+                "workspace = '/custom'\ncustom_value = 'preserve'\n[limits]\nterminal_seconds = 42\n",
+            )?;
             let initial = VmSettings::from(Config::load_from(&path)?);
             assert_eq!(initial.auto_approve_packages, Some(false));
-            assert!(initial.limits == Some(ExecutionLimits::default()));
             let mut edited = initial.clone();
             edited.auto_approve_tools = true;
-            edited.limits.as_mut().unwrap().terminal_seconds = 42;
             edited.mcp.insert(
                 "local".into(),
                 Mcp::Stdio {
@@ -1561,16 +1420,15 @@ Skill instructions.
             assert_eq!(config.workspace, Path::new("/custom"));
             assert!(VmSettings::from(config) == edited);
             let document = Config::read_settings(&path)?;
+            assert!(!document.contains_key("limits"));
             assert_eq!(document["custom_value"].as_str(), Some("preserve"));
             assert!(Config::save_vm_settings(&path, &initial, &initial).is_err());
             let mut legacy = edited.clone();
             legacy.model_fallbacks = None;
-            legacy.limits = None;
             legacy.auto_approve_packages = None;
             let mut legacy_update = legacy.clone();
             legacy_update.auto_approve_tools = false;
             Config::save_vm_settings(&path, &legacy, &legacy_update)?;
-            assert_eq!(Config::load_from(&path)?.limits.terminal_seconds, 42);
             assert!(
                 VmSettings::from(Config::load_from(&path)?)
                     .model_fallbacks

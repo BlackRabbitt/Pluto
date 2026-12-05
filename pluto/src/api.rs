@@ -10,11 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::time::Duration;
-use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    time::timeout,
-};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -135,8 +131,6 @@ pub enum Response {
         id: u64,
         package: String,
         auto_approve: bool,
-        #[serde(default)]
-        timeout_seconds: u32,
     },
     History {
         history: ChatHistory,
@@ -332,16 +326,12 @@ pub enum ChatActivityUpdate {
 
 pub async fn read_message<T: DeserializeOwned>(
     reader: &mut (impl AsyncBufRead + Unpin),
-    limit: u64,
 ) -> Result<Option<T>> {
     let mut line = Vec::new();
-    if reader.take(limit + 1).read_until(b'\n', &mut line).await? == 0 {
+    if reader.read_until(b'\n', &mut line).await? == 0 {
         return Ok(None);
     }
-    ensure!(
-        line.ends_with(b"\n") && line.len() as u64 <= limit,
-        "Invalid or oversized API frame"
-    );
+    ensure!(line.ends_with(b"\n"), "Incomplete API frame");
     Ok(Some(
         serde_json::from_slice(&line).context("Invalid API message")?,
     ))
@@ -353,6 +343,6 @@ pub async fn write_message(
 ) -> Result<()> {
     let mut frame = serde_json::to_vec(value)?;
     frame.push(b'\n');
-    timeout(Duration::from_secs(10), writer.write_all(&frame)).await??;
+    writer.write_all(&frame).await?;
     Ok(())
 }

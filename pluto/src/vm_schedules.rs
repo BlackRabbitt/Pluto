@@ -3,7 +3,6 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc, Weekday};
 use chrono_tz::Tz;
 use pluto::api::{GoalRun, GoalSchedule};
-use pluto::tools::with_deadline;
 use std::process::Stdio;
 use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex};
 
@@ -25,21 +24,20 @@ pub struct Schedules {
 }
 
 impl Schedules {
-    pub async fn get(&self, goal_id: &str, seconds: u32) -> Result<Option<GoalSchedule>> {
+    pub async fn get(&self, goal_id: &str) -> Result<Option<GoalSchedule>> {
         let _edit = self.edit.lock().await;
-        find_schedule(&read_crontab(seconds).await?, goal_id)
+        find_schedule(&read_crontab().await?, goal_id)
     }
 
     pub async fn save(
         &self,
         goal_id: &str,
         schedule: Option<GoalSchedule>,
-        seconds: u32,
     ) -> Result<Option<GoalSchedule>> {
         let _edit = self.edit.lock().await;
-        let current = read_crontab(seconds).await?;
+        let current = read_crontab().await?;
         let updated = edit_crontab(&current, goal_id, schedule)?;
-        replace_crontab(&current, &updated, seconds).await?;
+        replace_crontab(&current, &updated).await?;
         find_schedule(&updated, goal_id)
     }
 
@@ -48,10 +46,9 @@ impl Schedules {
         jobs: &Jobs,
         goal_id: String,
         due: i64,
-        seconds: u32,
     ) -> Result<Option<GoalRun>> {
         let _edit = self.edit.lock().await;
-        let current = read_crontab(seconds).await?;
+        let current = read_crontab().await?;
         if !one_time_is_due(&current, &goal_id, due, Utc::now().timestamp()) {
             return Ok(None);
         }
@@ -59,19 +56,14 @@ impl Schedules {
         // cron tick finds the same run by its due timestamp rather than queuing it again.
         let run = jobs.submit_once(goal_id.clone(), due)?;
         let updated = edit_crontab(&current, &goal_id, None)?;
-        replace_crontab(&current, &updated, seconds).await?;
+        replace_crontab(&current, &updated).await?;
         Ok(Some(run))
     }
 
-    pub async fn fire_recurring(
-        &self,
-        jobs: &Jobs,
-        goal_id: String,
-        seconds: u32,
-    ) -> Result<Option<GoalRun>> {
+    pub async fn fire_recurring(&self, jobs: &Jobs, goal_id: String) -> Result<Option<GoalRun>> {
         let now = Utc::now();
         let _edit = self.edit.lock().await;
-        let current = read_crontab(seconds).await?;
+        let current = read_crontab().await?;
         if !recurring_is_due(find_schedule(&current, &goal_id)?, now)? {
             return Ok(None);
         }
@@ -81,14 +73,13 @@ impl Schedules {
 }
 
 pub async fn migrate_legacy_schedules() -> Result<()> {
-    let seconds = 0;
-    let current = read_crontab(seconds).await?;
+    let current = read_crontab().await?;
     let timezone = iana_time_zone::get_timezone().ok().or_else(|| {
         // Alpine uses UTC before a localtime file has been installed.
         (!std::path::Path::new("/etc/localtime").exists()).then(|| "UTC".into())
     });
     let updated = migrate_legacy_entries(&current, timezone.as_deref())?;
-    replace_crontab(&current, &updated, seconds).await
+    replace_crontab(&current, &updated).await
 }
 
 fn migrate_legacy_entries(current: &str, timezone: Option<&str>) -> Result<String> {
@@ -280,11 +271,11 @@ fn write_recurring_entry(updated: &mut String, goal_id: &str, fields: &str, time
     ));
 }
 
-async fn replace_crontab(current: &str, updated: &str, seconds: u32) -> Result<()> {
+async fn replace_crontab(current: &str, updated: &str) -> Result<()> {
     if current != updated {
-        install_crontab(updated, seconds).await?;
+        install_crontab(updated).await?;
         ensure!(
-            read_crontab(seconds).await? == updated,
+            read_crontab().await? == updated,
             "The VM crontab did not retain the written schedule"
         );
     }
@@ -301,11 +292,8 @@ fn crontab_command() -> Command {
     command
 }
 
-async fn read_crontab(seconds: u32) -> Result<String> {
-    let output = with_deadline(seconds, "Reading the VM crontab", async {
-        Ok(crontab_command().arg("-l").output().await?)
-    })
-    .await?;
+async fn read_crontab() -> Result<String> {
+    let output = crontab_command().arg("-l").output().await?;
     if output.status.success() {
         return String::from_utf8(output.stdout).context("The VM crontab is not valid UTF-8");
     }
@@ -319,26 +307,23 @@ async fn read_crontab(seconds: u32) -> Result<String> {
     bail!("Could not read the VM crontab: {}", error.trim())
 }
 
-async fn install_crontab(contents: &str, seconds: u32) -> Result<()> {
-    with_deadline(seconds, "Updating the VM crontab", async {
-        let mut child = crontab_command()
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut stdin = child.stdin.take().context("Missing crontab input")?;
-        stdin.write_all(contents.as_bytes()).await?;
-        drop(stdin);
-        let output = child.wait_with_output().await?;
-        ensure!(
-            output.status.success() && output.stderr.is_empty(),
-            "Could not update the VM crontab: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        Ok(())
-    })
-    .await
+async fn install_crontab(contents: &str) -> Result<()> {
+    let mut child = crontab_command()
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("Missing crontab input")?;
+    stdin.write_all(contents.as_bytes()).await?;
+    drop(stdin);
+    let output = child.wait_with_output().await?;
+    ensure!(
+        output.status.success() && output.stderr.is_empty(),
+        "Could not update the VM crontab: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
 }
 
 #[cfg(test)]

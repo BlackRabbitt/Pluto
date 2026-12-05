@@ -74,16 +74,10 @@ impl FallbackSettings {
         failed: &FailedModels,
         input_budget: u64,
         needs_tools: bool,
-        candidate_limit: usize,
     ) -> Option<(Connection, &str, u64)> {
         let candidates: Vec<_> = self
             .models
             .iter()
-            .take(if candidate_limit == 0 {
-                self.models.len()
-            } else {
-                candidate_limit
-            })
             .filter_map(|entry| {
                 let model = entry.model.trim();
                 if model.is_empty() || !entry.free_open {

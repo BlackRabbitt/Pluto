@@ -355,6 +355,7 @@ mod chat_layout_tests {
             })
         };
         assert!(label(&render(Vec::new()), "Terminal working directory").is_some());
+        assert!(label(&render(Vec::new()), "Limits").is_none());
         for (tab, control) in [
             ("Skills", "Add skill"),
             ("MCP servers", "Test connection"),
@@ -674,10 +675,6 @@ mod chat_layout_tests {
         let phases = [
             (ModelPhase::Thinking, "Thinking…"),
             (ModelPhase::ReviewingToolResults, "Reviewing tool results…"),
-            (
-                ModelPhase::WritingPartialAnswer,
-                "Writing a partial answer…",
-            ),
         ];
         let phase_labels = phases.each_ref().map(|(_, label)| *label);
         for (phase, expected) in phases {
@@ -995,7 +992,6 @@ struct Desktop {
     context_usage: Option<TokenUsage>,
     switched_model: Option<(Provider, Option<u64>)>,
     fallback_draft: FallbackSettings,
-    limits_draft: pluto::tools::ExecutionLimits,
     fallback_check: Option<FallbackCheck>,
     model_cooldowns: Arc<ModelCooldowns>,
     history: ChatHistory,
@@ -1118,10 +1114,9 @@ impl Desktop {
             config_error: !notice.is_empty(),
             auto_approve_tools_draft: config.auto_approve_tools,
             fallback_draft: config.model_fallbacks.clone(),
-            limits_draft: config.limits,
             models_draft: config.models.clone(),
             fallback_check: None,
-            discovery_client: config.limits.model_client_builder().build()?,
+            discovery_client: reqwest::Client::builder().build()?,
             config,
             discovery_connection: None,
             discovery_model: String::new(),
@@ -1366,13 +1361,12 @@ impl Desktop {
                 );
             }
             saved.model_fallbacks = self.fallback_draft.clone();
-            saved.limits = self.limits_draft;
             let workspace = self.workspace.trim();
             if !workspace.is_empty() {
                 let path = Path::new(workspace);
                 saved.workspace = path.canonicalize().unwrap_or_else(|_| path.to_owned());
             }
-            let discovery_client = saved.limits.model_client_builder().build()?;
+            let discovery_client = reqwest::Client::builder().build()?;
             saved
                 .save()
                 .context("Could not write Pluto's settings file")?;
@@ -1393,14 +1387,13 @@ impl Desktop {
 
     fn reload_settings(&mut self) {
         match Config::load().and_then(|config| {
-            let discovery_client = config.limits.model_client_builder().build()?;
+            let discovery_client = reqwest::Client::builder().build()?;
             Ok((config, discovery_client))
         }) {
             Ok((config, discovery_client)) => {
                 self.discovery_client = discovery_client;
                 self.models_draft = config.models.clone();
                 self.fallback_draft = config.model_fallbacks.clone();
-                self.limits_draft = config.limits;
                 self.auto_approve_tools_draft = config.auto_approve_tools;
                 self.workspace = config.workspace.display().to_string();
                 self.config = config;
@@ -1422,7 +1415,6 @@ impl Desktop {
         self.tool_settings_dirty
             || self.models_draft != self.config.models
             || self.fallback_draft != self.config.model_fallbacks
-            || self.limits_draft != self.config.limits
             || self.auto_approve_tools_draft != self.config.auto_approve_tools
             || (!self.workspace.trim().is_empty()
                 && Path::new(self.workspace.trim()) != self.config.workspace)
@@ -1670,7 +1662,6 @@ impl Desktop {
         self.settings_page.tabs(ui);
         match self.settings_page {
             SettingsPage::Model => self.standalone_model_ui(ui),
-            SettingsPage::Limits => settings_tabs::limits_ui(ui, &mut self.limits_draft),
             SettingsPage::Skills => self.standalone_skills_ui(ui),
             SettingsPage::Mcp => self.standalone_mcp_ui(ui),
             SettingsPage::Approvals => self.standalone_approvals_ui(ui),
@@ -1751,10 +1742,9 @@ impl Desktop {
         match self.mcp_editor.show(ui, &self.config.mcp, false) {
             Some(McpAction::Test(name, server)) => {
                 let connection = server.clone();
-                let seconds = self.config.limits.mcp_discovery_seconds;
                 self.mcp_editor
                     .start_test(&self.runtime, ui.ctx(), name, server, async move {
-                        connection.test_connection_at(None, seconds).await
+                        connection.test_connection().await
                     });
             }
             Some(McpAction::Remove(name)) => {
@@ -1976,9 +1966,6 @@ impl Desktop {
                                         ModelPhase::Thinking => "Thinking…",
                                         ModelPhase::ReviewingToolResults => {
                                             "Reviewing tool results…"
-                                        }
-                                        ModelPhase::WritingPartialAnswer => {
-                                            "Writing a partial answer…"
                                         }
                                     };
                                     let heading = self.chat_activity.review_heading();

@@ -28,10 +28,8 @@ use tokio::{
     io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::{Mutex, mpsc, oneshot},
-    time::timeout,
 };
 
-const MAX_REQUEST_BYTES: u64 = 256 * 1024;
 pub(crate) const VM_WORKSPACE: &str = "/var/lib/pluto-workspace";
 const GOAL_WORKERS: usize = 2;
 
@@ -113,29 +111,25 @@ pub fn submit_scheduled_goal(
             let (input, mut output) = stream.into_split();
             write_message(&mut output, &request).await?;
             let mut input = BufReader::new(input);
-            timeout(Duration::from_secs(10), async {
-                let run = match read_message::<Response>(&mut input, MAX_REQUEST_BYTES).await? {
-                    Some(Response::GoalRun(run)) => run,
-                    Some(Response::Complete)
-                        if matches!(
-                            request,
-                            Request::FireOneTimeGoal { .. } | Request::FireRecurringGoal { .. }
-                        ) =>
-                    {
-                        return Ok(());
-                    }
-                    Some(Response::Error { message }) => bail!("{message}"),
-                    _ => bail!("Pluto did not return a goal run"),
-                };
-                match read_message::<Response>(&mut input, MAX_REQUEST_BYTES).await? {
-                    Some(Response::Complete) => println!("{}", run.run_id),
-                    Some(Response::Error { message }) => bail!("{message}"),
-                    _ => bail!("Pluto did not complete the submission"),
+            let run = match read_message::<Response>(&mut input).await? {
+                Some(Response::GoalRun(run)) => run,
+                Some(Response::Complete)
+                    if matches!(
+                        request,
+                        Request::FireOneTimeGoal { .. } | Request::FireRecurringGoal { .. }
+                    ) =>
+                {
+                    return Ok(());
                 }
-                Ok(())
-            })
-            .await
-            .context("Goal submission timed out")?
+                Some(Response::Error { message }) => bail!("{message}"),
+                _ => bail!("Pluto did not return a goal run"),
+            };
+            match read_message::<Response>(&mut input).await? {
+                Some(Response::Complete) => println!("{}", run.run_id),
+                Some(Response::Error { message }) => bail!("{message}"),
+                _ => bail!("Pluto did not complete the submission"),
+            }
+            Ok(())
         })
 }
 
@@ -286,12 +280,7 @@ impl Service {
         input: &mut (impl AsyncBufRead + Unpin),
         output: &mut (impl AsyncWrite + Unpin),
     ) -> Result<()> {
-        let Some(request) = timeout(
-            Duration::from_secs(10),
-            read_message(input, MAX_REQUEST_BYTES),
-        )
-        .await??
-        else {
+        let Some(request) = read_message(input).await? else {
             return Ok(());
         };
         let request = match request {
@@ -321,8 +310,7 @@ impl Service {
             }
             Request::GoalSchedule { goal_id } => {
                 self.jobs.goal(&goal_id)?;
-                let seconds = Config::load_from(&self.settings)?.limits.vm_admin_seconds;
-                let schedule = self.schedules.get(&goal_id, seconds).await?;
+                let schedule = self.schedules.get(&goal_id).await?;
                 return write_message(
                     output,
                     &Response::GoalSchedule {
@@ -334,8 +322,7 @@ impl Service {
             }
             Request::SaveGoalSchedule { goal_id, schedule } => {
                 self.jobs.goal(&goal_id)?;
-                let seconds = Config::load_from(&self.settings)?.limits.vm_admin_seconds;
-                let schedule = self.schedules.save(&goal_id, schedule, seconds).await?;
+                let schedule = self.schedules.save(&goal_id, schedule).await?;
                 return write_message(
                     output,
                     &Response::GoalSchedule {
@@ -346,23 +333,13 @@ impl Service {
                 .await;
             }
             Request::FireOneTimeGoal { goal_id, due } => {
-                let seconds = Config::load_from(&self.settings)?.limits.vm_admin_seconds;
-                if let Some(run) = self
-                    .schedules
-                    .fire_once(&self.jobs, goal_id, due, seconds)
-                    .await?
-                {
+                if let Some(run) = self.schedules.fire_once(&self.jobs, goal_id, due).await? {
                     write_message(output, &Response::GoalRun(run)).await?;
                 }
                 return Ok(());
             }
             Request::FireRecurringGoal { goal_id } => {
-                let seconds = Config::load_from(&self.settings)?.limits.vm_admin_seconds;
-                if let Some(run) = self
-                    .schedules
-                    .fire_recurring(&self.jobs, goal_id, seconds)
-                    .await?
-                {
+                if let Some(run) = self.schedules.fire_recurring(&self.jobs, goal_id).await? {
                     write_message(output, &Response::GoalRun(run)).await?;
                 }
                 return Ok(());
@@ -478,7 +455,7 @@ impl Service {
             }
             Request::ModelCapabilities => {
                 let config = Config::load_from(&self.settings)?;
-                let discovery = config.limits.model_client_builder().build()?;
+                let discovery = reqwest::Client::builder().build()?;
                 let mode = config.models.mode;
                 let profile = config.models.profile(mode);
                 let model = profile.name.trim();
@@ -565,14 +542,12 @@ impl Service {
                 return write_message(output, &Response::VmSettings { settings }).await;
             }
             Request::ListModels { mode, profile } => {
-                let config = Config::load_from(&self.settings)?;
-                let discovery = config.limits.model_client_builder().build()?;
+                let discovery = reqwest::Client::builder().build()?;
                 let names = profile.connection(mode)?.models(&discovery).await?;
                 return write_message(output, &Response::Models { names }).await;
             }
             Request::CheckFallbackModel { model } => {
-                let config = Config::load_from(&self.settings)?;
-                let discovery = config.limits.model_client_builder().build()?;
+                let discovery = reqwest::Client::builder().build()?;
                 let metadata = model
                     .connection()?
                     .fallback_metadata(&discovery, model.model.trim())
@@ -580,13 +555,7 @@ impl Service {
                 return write_message(output, &Response::FallbackModelMetadata { metadata }).await;
             }
             Request::TestMcp { server } => {
-                let config = Config::load_from(&self.settings)?;
-                let names = server
-                    .test_connection_at(
-                        Some(Path::new(VM_WORKSPACE)),
-                        config.limits.mcp_discovery_seconds,
-                    )
-                    .await?;
+                let names = server.test_vm_connection(Path::new(VM_WORKSPACE)).await?;
                 return write_message(output, &Response::McpTools { names }).await;
             }
             Request::InspectSkill { path } => {
@@ -738,13 +707,12 @@ impl Service {
             emit,
         );
         tokio::pin!(turn);
-        let package_timeout_seconds = config.limits.vm_admin_seconds;
         let mut approvals = config;
         let mut decision = None;
         let mut next_id = 1;
         let mut finished = None;
         loop {
-            let request = read_message::<Request>(input, MAX_REQUEST_BYTES);
+            let request = read_message::<Request>(input);
             tokio::pin!(request);
             let request = loop {
                 let event = if let Some(result) = finished.take() {
@@ -789,7 +757,6 @@ impl Service {
                             id,
                             package,
                             auto_approve: approvals.auto_approve_packages,
-                            timeout_seconds: package_timeout_seconds,
                         }
                     }
                     Event::ModelRequestFailed(description, reply) => {
@@ -802,7 +769,6 @@ impl Service {
                         let message = match phase {
                             ModelPhase::Thinking => "Thinking…",
                             ModelPhase::ReviewingToolResults => "Reviewing tool results…",
-                            ModelPhase::WritingPartialAnswer => "Writing a partial answer…",
                         };
                         Response::Status {
                             message: message.into(),

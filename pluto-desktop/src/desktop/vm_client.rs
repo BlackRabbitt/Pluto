@@ -509,23 +509,20 @@ impl VmUsage {
     }
 }
 
-async fn vm_usage(instance: String, seconds: u32) -> Result<VmUsage> {
-    let output = pluto::tools::with_deadline(seconds, "Reading VM usage", async {
-        Ok(lima_command()?
-            .args([
-                "shell",
-                "--tty=false",
-                "--workdir=/",
-                &instance,
-                "sh",
-                "-ec",
-                VM_USAGE_COMMAND,
-            ])
-            .kill_on_drop(true)
-            .output()
-            .await?)
-    })
-    .await?;
+async fn vm_usage(instance: String) -> Result<VmUsage> {
+    let output = lima_command()?
+        .args([
+            "shell",
+            "--tty=false",
+            "--workdir=/",
+            &instance,
+            "sh",
+            "-ec",
+            VM_USAGE_COMMAND,
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await?;
     ensure!(output.status.success(), "Could not read usage from the VM");
     VmUsage::parse(std::str::from_utf8(&output.stdout)?)
 }
@@ -538,7 +535,7 @@ struct VmUsageMonitor {
 }
 
 impl VmUsageMonitor {
-    fn show(&mut self, ui: &mut egui::Ui, runtime: &Runtime, instance: &str, seconds: u32) {
+    fn show(&mut self, ui: &mut egui::Ui, runtime: &Runtime, instance: &str) {
         self.sample.poll();
         if matches!(self.sample, Lookup::Complete(_))
             && let Lookup::Complete(result) = std::mem::take(&mut self.sample)
@@ -549,7 +546,7 @@ impl VmUsageMonitor {
         if matches!(self.sample, Lookup::Idle) && self.next_sample.is_none_or(|next| next <= now) {
             self.next_sample = Some(now + VM_USAGE_INTERVAL);
             self.sample
-                .start(runtime, ui.ctx(), vm_usage(instance.to_owned(), seconds));
+                .start(runtime, ui.ctx(), vm_usage(instance.to_owned()));
         }
         if matches!(self.sample, Lookup::Idle)
             && let Some(next) = self.next_sample
@@ -1225,19 +1222,8 @@ impl VmClient {
         self.runtime_ui(ui);
         let running =
             matches!(&self.resources, Lookup::Complete(Ok(info)) if info.status == "Running");
-        let limits = self
-            .settings_form
-            .as_ref()
-            .map(VmSettingsForm::saved_limits)
-            .unwrap_or_default();
-        self.packages.show(
-            ui,
-            &self.runtime,
-            &self.instance,
-            running,
-            self.busy,
-            limits,
-        );
+        self.packages
+            .show(ui, &self.runtime, &self.instance, running, self.busy);
         ui.separator();
         let action = ui
             .add_enabled_ui(self.ready && !self.busy, |ui| {
@@ -1328,11 +1314,7 @@ impl VmClient {
         if (!self.busy || self.ready)
             && matches!(&self.resources, Lookup::Complete(Ok(info)) if info.status == "Running")
         {
-            let seconds = self
-                .settings_form
-                .as_ref()
-                .map_or(0, |form| form.saved_limits().vm_admin_seconds);
-            self.usage.show(ui, &self.runtime, &self.instance, seconds);
+            self.usage.show(ui, &self.runtime, &self.instance);
         } else {
             self.usage = VmUsageMonitor::default();
         }
@@ -1655,7 +1637,7 @@ async fn exchange(
     let mut input = child.stdin.take().context("Missing VM input pipe")?;
     let mut output = BufReader::new(child.stdout.take().context("Missing VM output pipe")?);
     write_message(&mut input, &request).await?;
-    while let Some(response) = read_message::<Response>(&mut output, 64 * 1024 * 1024).await? {
+    while let Some(response) = read_message::<Response>(&mut output).await? {
         let (id, description, rule, error, retry) = match response {
             Response::Approval {
                 id,
@@ -1668,7 +1650,6 @@ async fn exchange(
                 id,
                 package,
                 auto_approve,
-                timeout_seconds,
             } => {
                 ensure!(
                     matches!(
@@ -1696,7 +1677,7 @@ async fn exchange(
                     || async {
                         emit(ClientEvent::InstallingPackage(package.clone()))
                             .map_err(|_| anyhow::anyhow!("Client closed"))?;
-                        install_package(instance.to_owned(), package.clone(), timeout_seconds).await
+                        install_package(instance.to_owned(), package.clone()).await
                     },
                 ).await?;
                 if outcome == PackageOutcome::Skipped && skipped.insert(package.clone()) {

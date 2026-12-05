@@ -743,14 +743,14 @@ mod chat_layout_tests {
         assert!(!labels.iter().any(|(label, _)| label == result_output));
         let row = find_label(
             &labels,
-            "▸ Reviewing result · fixture / lookup · Found fixture…",
+            "▸ fixture / lookup · Reviewing result",
         );
         render(&mut desktop, click(row));
         find_label(&render(&mut desktop, Vec::new()), result_output);
         desktop.chat_activity.stop_review();
         find_label(
             &render(&mut desktop, Vec::new()),
-            "▾ Result · fixture / lookup · Found fixture…",
+            "▾ fixture / lookup",
         );
 
         desktop.tool_progress = Some(ToolProgress {

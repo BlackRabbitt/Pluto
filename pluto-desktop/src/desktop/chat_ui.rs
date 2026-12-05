@@ -325,6 +325,7 @@ struct TurnActivity {
 struct ResultRow {
     result: ToolResult,
     preview: String,
+    terminal: Option<CommandOutput>,
 }
 
 impl ChatActivity {
@@ -338,12 +339,15 @@ impl ChatActivity {
         if result.loaded_skill {
             turn.skills.remove(&result.activity.name);
         }
-        let preview = if result.loaded_skill {
-            String::new()
-        } else {
-            result_preview(&result.output)
-        };
-        turn.results.push(ResultRow { result, preview });
+        let terminal = CommandOutput::parse(&result.output);
+        let preview = terminal
+            .as_ref()
+            .map_or_else(|| output_preview(&result.output), CommandOutput::preview);
+        turn.results.push(ResultRow {
+            result,
+            preview,
+            terminal,
+        });
     }
 
     pub(super) fn start_review(&mut self, index: usize) {
@@ -364,7 +368,13 @@ impl ChatActivity {
         (count > 1).then(|| format!("Reviewing {count} results…"))
     }
 
-    fn show(&self, ui: &mut egui::Ui, chat_id: &impl std::hash::Hash, index: usize) {
+    fn show(
+        &self,
+        ui: &mut egui::Ui,
+        chat_id: &impl std::hash::Hash,
+        index: usize,
+        column_width: f32,
+    ) {
         let Some(turn) = self.turns.get(&index) else {
             return;
         };
@@ -377,7 +387,7 @@ impl ChatActivity {
         for (position, row) in turn.results.iter().enumerate() {
             let result = &row.result;
             let reviewing = self.active_review == Some(index) && turn.reviewed.contains(&position);
-            let summary = if result.loaded_skill {
+            let title = if result.loaded_skill {
                 let phase = if reviewing {
                     " · Reviewing instructions"
                 } else {
@@ -385,71 +395,123 @@ impl ChatActivity {
                 };
                 format!("Loaded skill · {}{phase}", result.activity.name)
             } else {
-                let phase = if reviewing {
-                    "Reviewing result"
+                let tool = if row.terminal.is_some() {
+                    format!("Terminal · {}", result.activity.name)
                 } else {
-                    "Result"
+                    result.activity.to_string()
                 };
-                format!("{phase} · {} · {}", result.activity, row.preview)
+                if reviewing {
+                    format!("{tool} · Reviewing result")
+                } else {
+                    tool
+                }
             };
             let id = ui.make_persistent_id(("tool_result", chat_id, index, position));
             let mut open = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
             let arrow = if open { "▾" } else { "▸" };
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(format!("{arrow} {summary}")).small())
+            ui.scope(|ui| {
+                ui.set_max_width(column_width.min(640.0));
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("{arrow} {title}")).small().strong(),
+                        )
                         .frame(false)
                         .truncate(),
-                )
-                .on_hover_text(&summary)
-                .clicked()
-            {
-                open = !open;
-                ui.data_mut(|data| data.insert_temp(id, open));
-            }
-            if open {
-                egui::ScrollArea::both()
-                    .id_salt(id)
-                    .max_height(190.0)
-                    .show(ui, |ui| {
-                        let output = if result.output.is_empty() {
-                            "No output"
-                        } else {
-                            &result.output
-                        };
-                        ui.add(
-                            egui::Label::new(RichText::new(output).monospace())
-                                .wrap_mode(egui::TextWrapMode::Extend)
-                                .selectable(true),
-                        );
-                    });
-            }
+                    )
+                    .on_hover_text(&title)
+                    .clicked()
+                {
+                    open = !open;
+                    ui.data_mut(|data| data.insert_temp(id, open));
+                }
+                if !result.loaded_skill {
+                    ui.add(egui::Label::new(RichText::new(&row.preview).small()).truncate())
+                        .on_hover_text(&row.preview);
+                }
+                if open {
+                    egui::ScrollArea::vertical()
+                        .id_salt(id)
+                        .max_height(190.0)
+                        .min_scrolled_height(0.0)
+                        .show(ui, |ui| {
+                            if let Some(terminal) = &row.terminal {
+                                for (label, text) in [
+                                    ("Standard output", &terminal.stdout),
+                                    ("Standard error", &terminal.stderr),
+                                ] {
+                                    if !text.trim().is_empty() {
+                                        ui.label(RichText::new(label).small().strong());
+                                        show_result_text(ui, text);
+                                    }
+                                }
+                                if terminal.stdout.trim().is_empty()
+                                    && terminal.stderr.trim().is_empty()
+                                {
+                                    show_result_text(ui, "No output");
+                                }
+                            } else {
+                                show_result_text(
+                                    ui,
+                                    if result.output.is_empty() {
+                                        "No output"
+                                    } else {
+                                        &result.output
+                                    },
+                                );
+                            }
+                        });
+                }
+            });
         }
     }
 }
 
-fn result_preview(output: &str) -> String {
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(output)
-        && let (Some(exit_code), Some(stdout), Some(stderr)) = (
-            value.get("exit_code"),
-            value["stdout"].as_str(),
-            value["stderr"].as_str(),
-        )
-        && (exit_code.is_number() || exit_code.is_null())
-    {
-        let text = if stdout.trim().is_empty() {
-            stderr
+fn show_result_text(ui: &mut egui::Ui, output: &str) {
+    ui.add(
+        egui::Label::new(RichText::new(output).monospace())
+            .wrap()
+            .selectable(true),
+    );
+}
+
+struct CommandOutput {
+    exit_code: Option<i64>,
+    stdout: String,
+    stderr: String,
+}
+
+impl CommandOutput {
+    fn parse(output: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(output).ok()?;
+        let exit = value.get("exit_code")?;
+        let exit_code = if exit.is_null() {
+            None
         } else {
-            stdout
+            Some(exit.as_i64()?)
         };
-        let preview = output_preview(text);
-        return match exit_code.as_i64() {
-            Some(0) => preview,
-            Some(code) => format!("Exit {code} · {preview}"),
-            None => format!("Command terminated · {preview}"),
-        };
+        Some(Self {
+            exit_code,
+            stdout: value.get("stdout")?.as_str()?.to_owned(),
+            stderr: value.get("stderr")?.as_str()?.to_owned(),
+        })
     }
-    output_preview(output)
+
+    fn preview(&self) -> String {
+        let text = if !self.stderr.trim().is_empty()
+            && (self.exit_code != Some(0) || self.stdout.trim().is_empty())
+        {
+            &self.stderr
+        } else {
+            &self.stdout
+        };
+        let status = match self.exit_code {
+            Some(0) => "Succeeded".to_owned(),
+            Some(code) => format!("Failed (exit {code})"),
+            None => "Command terminated".to_owned(),
+        };
+        format!("{status} · {}", output_preview(text))
+    }
 }
 
 fn output_preview(output: &str) -> String {
@@ -508,7 +570,7 @@ pub(super) fn chat_transcript(
                     history.timestamp(index),
                     markdown,
                 );
-                activity.show(ui, &id, index);
+                activity.show(ui, &id, index, column_width);
             }
             status(ui);
         });

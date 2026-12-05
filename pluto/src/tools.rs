@@ -871,6 +871,22 @@ fn terminal_activity(args: &Value) -> ToolActivity {
         .flatten()
         .map(Value::as_str);
     let first = arguments.next().flatten();
+    // Display a sleep duration without exposing arbitrary terminal arguments.
+    let sleep_seconds = match (command, first, arguments.clone().next().flatten()) {
+        ("sleep", Some(seconds), None) => Some(seconds),
+        ("sh" | "bash", Some("sleep"), Some(seconds)) => Some(seconds),
+        ("sh" | "bash", Some("-c"), Some(script)) => script.strip_prefix("sleep "),
+        _ => None,
+    }
+    .and_then(|seconds| seconds.parse::<u64>().ok());
+    if let Some(seconds) = sleep_seconds {
+        let name = match (command, first) {
+            ("sleep", _) => format!("sleep {seconds}"),
+            (_, Some("-c")) => format!("{command} -c 'sleep {seconds}'"),
+            _ => format!("{command} sleep {seconds}"),
+        };
+        return ToolActivity { name, action: None };
+    }
     let script = match command.split('.').next() {
         Some("python" | "python3" | "node" | "ruby" | "perl") => first
             .filter(|arg| !arg.starts_with('-'))

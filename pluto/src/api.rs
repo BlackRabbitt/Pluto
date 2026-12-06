@@ -16,6 +16,14 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     History,
+    ReadDiagnostics {
+        chat_id: String,
+        previous: bool,
+    },
+    CaptureDiagnostics {
+        chat_id: String,
+        enabled: bool,
+    },
     OpenChat {
         chat_id: String,
     },
@@ -127,6 +135,11 @@ pub enum Request {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    Diagnostics {
+        jsonl: String,
+        previous_available: bool,
+        capture_enabled: bool,
+    },
     PackageInstall {
         id: u64,
         package: String,

@@ -318,9 +318,9 @@ const PICK_FILE: &str =
     "return POSIX path of (choose file with prompt \"Choose a file to import\")";
 const PICK_FOLDER: &str =
     "return POSIX path of (choose folder with prompt \"Choose a folder to import\")";
-const SAVE_FILE: &str = "return POSIX path of (choose file name with prompt \"Save from Pluto VM\" default name (item 1 of argv))";
+pub(super) const SAVE_FILE: &str = "return POSIX path of (choose file name with prompt \"Save from Pluto VM\" default name (item 1 of argv))";
 
-async fn picker(action: &str, suggested_name: Option<&str>) -> Result<Option<PathBuf>> {
+pub(super) async fn picker(action: &str, suggested_name: Option<&str>) -> Result<Option<PathBuf>> {
     let script =
         format!("on run argv\ntry\n{action}\non error number -128\nreturn \"\"\nend try\nend run");
     let mut command = Command::new("/usr/bin/osascript");

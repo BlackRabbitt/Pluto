@@ -4,6 +4,7 @@ mod model_settings;
 mod settings_tabs;
 #[cfg(unix)]
 mod vm_client;
+mod vm_diagnostics;
 mod vm_files;
 #[cfg(unix)]
 mod vm_jobs;
@@ -741,17 +742,11 @@ mod chat_layout_tests {
         desktop.chat_activity.start_review(0);
         let labels = render(&mut desktop, Vec::new());
         assert!(!labels.iter().any(|(label, _)| label == result_output));
-        let row = find_label(
-            &labels,
-            "▸ fixture / lookup · Reviewing result",
-        );
+        let row = find_label(&labels, "▸ fixture / lookup · Reviewing result");
         render(&mut desktop, click(row));
         find_label(&render(&mut desktop, Vec::new()), result_output);
         desktop.chat_activity.stop_review();
-        find_label(
-            &render(&mut desktop, Vec::new()),
-            "▾ fixture / lookup",
-        );
+        find_label(&render(&mut desktop, Vec::new()), "▾ fixture / lookup");
 
         desktop.tool_progress = Some(ToolProgress {
             activity: tools::ToolActivity {
@@ -981,6 +976,7 @@ struct Desktop {
     events: mpsc::Receiver<Event>,
     sender: mpsc::Sender<Event>,
     diagnostics: Option<diagnostics::LogSender>,
+    diagnostics_view: Option<vm_diagnostics::VmDiagnostics>,
     config: Config,
     discovery_client: reqwest::Client,
     discovery_connection: Option<Connection>,
@@ -1129,6 +1125,7 @@ impl Desktop {
             events,
             sender,
             diagnostics: None,
+            diagnostics_view: None,
             notice,
             history,
             markdown_cache: CommonMarkCache::default(),
@@ -1257,6 +1254,7 @@ impl Desktop {
     }
 
     fn open_chat(&mut self, path: Option<PathBuf>) {
+        self.diagnostics_view = None;
         self.settings = false;
         if path == self.active_chat || !self.persist_chat() {
             return;
@@ -1549,6 +1547,12 @@ impl Desktop {
                     .small()
                     .weak(),
             );
+            if self.diagnostics.is_some()
+                && self.active_chat.is_some()
+                && ui.link("Diagnostics").clicked()
+            {
+                self.diagnostics_view = Some(Default::default());
+            }
             let Some(connection) = self.discovery_connection.clone() else {
                 return;
             };
@@ -1895,6 +1899,7 @@ impl Desktop {
             ui.add_space(20.0);
             if ui.selectable_label(!self.settings, "Chat").clicked() {
                 self.settings = false;
+                self.diagnostics_view = None;
             }
             if ui.selectable_label(self.settings, "Settings").clicked() && !self.settings {
                 #[cfg(unix)]
@@ -1929,6 +1934,22 @@ impl Desktop {
                 if self.settings {
                     self.composer.picker_catalog = Lookup::Idle;
                     egui::ScrollArea::vertical().show(ui, |ui| self.settings_ui(ui));
+                    return;
+                }
+                if let Some(view) = &mut self.diagnostics_view {
+                    if ui.link("Back to chat").clicked() {
+                        self.diagnostics_view = None;
+                    } else if let Ok(path) = Config::path() {
+                        view.show(
+                            ui,
+                            &self.runtime,
+                            vm_diagnostics::DiagnosticsSource::Local(
+                                path.with_file_name("agent-debug.jsonl"),
+                            ),
+                            self.active_chat.as_deref().and_then(ChatStore::chat_id),
+                            &self.history,
+                        );
+                    }
                     return;
                 }
                 self.chat_heading(ui);

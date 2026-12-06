@@ -222,6 +222,7 @@ pub async fn chat(
         append_tool_result(&mut messages, &emit, &call_id, activity, instructions, true);
     }
 
+    let mut successful_calls = std::collections::BTreeMap::new();
     let mut tool_calls = 0;
     let mut request_number = 0;
     let mut repair_tool_arguments = false;
@@ -254,7 +255,23 @@ One or more tool calls were skipped because their arguments were not a valid JSO
             messages[0]["content"] = json!(format!(
                 "{system_prompt}{repair_instructions}\n\nCurrent local date and time: {timestamp}\nLocal time zone: {zone}"
             ));
-            trace.record("model_request", || json!({"request": request_number, "messages": messages.len(), "tools_offered": definitions.len()}));
+            trace.record("model_request", || {
+                let active_user = messages.iter().rposition(|message| message["role"] == "user");
+                let repeated_user_indices = active_user.map(|active| {
+                    messages[..active].iter().enumerate()
+                        .filter(|(_, message)| message["role"] == "user" && message["content"] == messages[active]["content"])
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>()
+                });
+                let tool_results = messages.iter().filter_map(|message| message["tool_call_id"].as_str())
+                    .map(|id| trace.arguments_id(id).to_string()).collect::<Vec<_>>();
+                json!({
+                    "request": request_number, "messages": messages.len(), "tools_offered": definitions.len(),
+                    "message_roles": messages.iter().map(|message| message["role"].as_str()).collect::<Vec<_>>(),
+                    "active_user_index": active_user, "repeated_user_indices": repeated_user_indices,
+                    "tool_result_ids": tool_results,
+                })
+            });
             let started = Instant::now();
             let can_route = connection.provider == Provider::OpenAiCompatible
                 && (config.model_fallbacks.enabled || local_fallback.is_some());
@@ -262,9 +279,18 @@ One or more tool calls were skipped because their arguments were not a valid JSO
             let mut retry_delay = None;
             let result = async {
                 ensure!(!cooling, "Model provider is cooling down after HTTP 429");
-                let response = connection
+                let request = connection
                     .chat_request(&client, model, &messages, &definitions, thinking.as_ref())?
-                    .send()
+                    .build()?;
+                trace.record_payload("model_request_payload", || {
+                    json!({
+                        "request": request_number, "endpoint": request.url().as_str(),
+                        "body": request.body().and_then(|body| body.as_bytes())
+                            .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok()),
+                    })
+                });
+                let response = client
+                    .execute(request)
                     .await
                     .context("Could not reach the model endpoint")?;
                 trace.record(
@@ -408,7 +434,17 @@ One or more tool calls were skipped because their arguments were not a valid JSO
         let message = response
             .pointer("/choices/0/message")
             .context("Model response has no message")?;
+        trace.record_payload("model_response_payload", || {
+            json!({
+                "request": request_number, "message": message,
+            })
+        });
         let calls = message.get("tool_calls").and_then(Value::as_array);
+        trace.record("model_decision", || json!({
+            "request": request_number,
+            "tool_calls": calls.map_or(0, Vec::len),
+            "has_reply_text": message["content"].as_str().is_some_and(|text| !text.trim().is_empty()),
+        }));
         let Some(calls) = calls.filter(|calls| !calls.is_empty()) else {
             return message
                 .get("content")
@@ -450,7 +486,24 @@ One or more tool calls were skipped because their arguments were not a valid JSO
                 .as_str()
                 .context("Model tool call lacks a name")?;
             let started = Instant::now();
-            trace.record("tool_requested", || json!({"call": tool_calls, "tool": name.chars().take(128).collect::<String>(), "arguments_id": trace.arguments_id(raw)}));
+            let call_id = trace.arguments_id(id).to_string();
+            let normalized_id = args
+                .as_ref()
+                .map(|args| trace.arguments_id(&args.to_string()));
+            let key = normalized_id.map(|arguments| (name.to_owned(), arguments));
+            trace.record("tool_requested", || json!({
+                "request": request_number, "call": tool_calls, "call_id": call_id,
+                "tool": name.chars().take(128).collect::<String>(), "arguments_id": trace.arguments_id(raw),
+                "same_as_successful_call": key.as_ref().and_then(|key| successful_calls.get(key)),
+                "action": args.as_ref().and_then(|args| {
+                    let argv = args["args"].as_array()?;
+                    match (name, args["command"].as_str(), argv.as_slice()) {
+                        ("terminal", Some("sleep"), [seconds]) => seconds.as_str()?.parse::<u64>()
+                            .ok().map(|seconds| format!("sleep {seconds}")),
+                        _ => None,
+                    }
+                }),
+            }));
             let Some(args) = args else {
                 trace.record("tool_finished", || json!({"call": tool_calls, "duration_ms": started.elapsed().as_millis(), "outcome": "error", "reason": "invalid_arguments", "result_bytes": null}));
                 emit(Event::ToolResult(ToolResult {
@@ -521,7 +574,31 @@ One or more tool calls were skipped because their arguments were not a valid JSO
                     tools.call(name, args).await
                 }
             };
-            trace.record("tool_finished", || json!({"call": tool_calls, "duration_ms": started.elapsed().as_millis(), "outcome": if result.is_ok() { "returned" } else { "error" }, "result_bytes": result.as_ref().ok().map(String::len)}));
+            let terminal = (name == "terminal")
+                .then(|| {
+                    result
+                        .as_ref()
+                        .ok()
+                        .and_then(|output| serde_json::from_str::<Value>(output).ok())
+                })
+                .flatten();
+            let exit_code = terminal
+                .as_ref()
+                .and_then(|output| output["exit_code"].as_i64());
+            if result.is_ok()
+                && (name != "terminal" || exit_code == Some(0))
+                && let Some(key) = key
+            {
+                successful_calls.entry(key).or_insert(tool_calls);
+            }
+            trace.record("tool_finished", || json!({
+                "call": tool_calls, "call_id": call_id, "duration_ms": started.elapsed().as_millis(),
+                "outcome": if result.is_ok() { "returned" } else { "error" },
+                "result_bytes": result.as_ref().ok().map(String::len),
+                "exit_code": exit_code,
+                "stdout_empty": terminal.as_ref().and_then(|output| output["stdout"].as_str()).map(str::is_empty),
+                "stderr_empty": terminal.as_ref().and_then(|output| output["stderr"].as_str()).map(str::is_empty),
+            }));
             let loaded_skill = name == "load_skill" && result.is_ok();
             let output = result.unwrap_or_else(|error| format!("Tool error: {error:#}"));
             append_tool_result(&mut messages, &emit, id, activity, output, loaded_skill);

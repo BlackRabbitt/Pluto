@@ -637,6 +637,7 @@ pub(super) struct VmClient {
     busy: bool,
     page: VmPage,
     files: VmFiles,
+    diagnostics: super::vm_diagnostics::VmDiagnostics,
     jobs: VmJobs,
     packages: VmPackages,
     skipped_packages: ChatPackageSkips,
@@ -653,6 +654,7 @@ pub(super) struct VmClient {
 enum VmPage {
     Chat,
     Files,
+    Diagnostics,
     Jobs,
     Settings,
 }
@@ -726,6 +728,7 @@ impl VmClient {
             ready: false,
             busy: false,
             page: VmPage::Chat,
+            diagnostics: Default::default(),
             files: VmFiles::default(),
             jobs: VmJobs::default(),
             packages: VmPackages::default(),
@@ -1168,6 +1171,12 @@ impl VmClient {
                 self.resources = Lookup::Idle;
                 self.reconnect(ui.ctx());
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.chat_id.is_some() && ui.link("Diagnostics").clicked() {
+                    self.diagnostics = Default::default();
+                    self.page = VmPage::Diagnostics;
+                }
+            });
         });
         let capabilities = match &self.capabilities {
             Lookup::Complete(Ok(caps)) => (caps.provider, caps.context_window),
@@ -1529,6 +1538,23 @@ impl eframe::App for VmClient {
             return;
         }
         self.usage = VmUsageMonitor::default();
+        if self.page == VmPage::Diagnostics {
+            egui::CentralPanel::default().show(context, |ui| {
+                if ui.link("Back to chat").clicked() {
+                    self.page = VmPage::Chat;
+                    return;
+                }
+                self.diagnostics.show(
+                    ui,
+                    &self.runtime,
+                    super::vm_diagnostics::DiagnosticsSource::Vm(self.instance.clone()),
+                    self.chat_id.as_deref(),
+                    &self.history,
+                );
+            });
+            self.approval(context);
+            return;
+        }
         if self.page == VmPage::Files {
             egui::CentralPanel::default()
                 .frame(
@@ -1612,6 +1638,8 @@ async fn exchange(
             | Request::PickerCatalog
             | Request::ModelCapabilities
             | Request::SavedApprovals
+            | Request::ReadDiagnostics { .. }
+            | Request::CaptureDiagnostics { .. }
     ) {
         command.arg("--start");
     }

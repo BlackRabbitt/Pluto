@@ -170,6 +170,7 @@ async fn serve_api(state: PathBuf, socket: PathBuf) -> Result<()> {
         cooldowns: ModelCooldowns::default(),
         conversation: Mutex::new(()),
         log,
+        diagnostic_capture_disabled: Mutex::new(Default::default()),
     });
     for _ in 0..GOAL_WORKERS {
         tokio::spawn(Arc::clone(&service).goal_worker());
@@ -195,6 +196,7 @@ struct Service {
     cooldowns: ModelCooldowns,
     conversation: Mutex<()>,
     log: LogSender,
+    diagnostic_capture_disabled: Mutex<std::collections::BTreeSet<String>>,
 }
 
 fn chat_summaries(entries: Vec<ChatEntry>) -> Vec<ChatSummary> {
@@ -284,6 +286,50 @@ impl Service {
             return Ok(());
         };
         let request = match request {
+            Request::ReadDiagnostics { chat_id, previous } => {
+                let current = self.settings.with_file_name("diagnostics.jsonl");
+                let rotated = current.with_extension("previous.jsonl");
+                let previous_available = tokio::fs::try_exists(&rotated).await?;
+                let path = if previous { rotated } else { current };
+                let log = match tokio::fs::read_to_string(path).await {
+                    Ok(log) => log,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound && !previous => {
+                        String::new()
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let jsonl = log
+                    .lines()
+                    .filter(|line| {
+                        serde_json::from_str::<serde_json::Value>(line)
+                            .is_ok_and(|entry| entry["chat_id"] == chat_id)
+                    })
+                    .map(|line| format!("{line}\n"))
+                    .collect();
+                let capture_enabled = !self
+                    .diagnostic_capture_disabled
+                    .lock()
+                    .await
+                    .contains(&chat_id);
+                return write_message(
+                    output,
+                    &Response::Diagnostics {
+                        jsonl,
+                        previous_available,
+                        capture_enabled,
+                    },
+                )
+                .await;
+            }
+            Request::CaptureDiagnostics { chat_id, enabled } => {
+                let mut capture = self.diagnostic_capture_disabled.lock().await;
+                if enabled {
+                    capture.remove(&chat_id);
+                } else {
+                    capture.insert(chat_id);
+                }
+                return Ok(());
+            }
             Request::SaveGoal { goal_id, prompt } => return self.jobs.save_goal(&goal_id, &prompt),
             Request::SubmitGoal {
                 goal_id,
@@ -507,7 +553,9 @@ impl Service {
             Request::Decision { .. } | Request::PackageResult { .. } => {
                 bail!("No action is awaiting a decision")
             }
-            Request::SaveGoal { .. }
+            Request::ReadDiagnostics { .. }
+            | Request::CaptureDiagnostics { .. }
+            | Request::SaveGoal { .. }
             | Request::SubmitGoal { .. }
             | Request::GoalRun { .. }
             | Request::CancelGoalRun { .. }
@@ -642,7 +690,10 @@ impl Service {
             },
         )
         .await?;
-        let trace = Trace::new(Some(self.log.clone()), ChatStore::chat_id(&path));
+        let capture = self.diagnostic_capture_disabled.lock().await;
+        let trace = Trace::new(Some(self.log.clone()), ChatStore::chat_id(&path))
+            .with_payload_capture(chat_id.as_ref().is_some_and(|id| !capture.contains(id)));
+        drop(capture);
         let answer = self
             .run_turn(
                 config,

@@ -81,7 +81,7 @@ To pin Rust for this checkout, run `rustup toolchain install 1.100.0` and `rustu
 - **Settings.** Both modes share the tab and model forms. Standalone settings use a local TOML file. In VM mode, the service reads and saves that instance’s TOML over the API. Model discovery and fallback checks use the VM’s network and token environment. VM saves preserve unrelated fields and reject stale edits. The `vm configure` command replaces the full VM settings file.
 - **VM lifecycle.** Desktop creates instances using the bundled VM CLI. Start, stop, and restart run through Lima. Usage sampling reads Linux CPU and memory counters over SSH while VM Settings is open. Status and usage checks leave stopped instances stopped.
 - **Widget state.** Scope Markdown widgets and nested scroll areas to the chat and message. Keep the composer outside the scrolling history.
-- **Diagnostics and storage.** Use the saved chat filename stem for `chat_id`, including through archive and restore. Standalone rotates `agent-debug.jsonl`. The VM rotates `diagnostics.jsonl`. Record identifiers, decisions, and timings. Keep raw content and credentials out of events. Check older TOML and chat JSON when adding fields.
+- **Diagnostics and storage.** Use the saved chat filename stem for `chat_id`, including through archive and restore. Standalone rotates `agent-debug.jsonl`. The VM rotates `diagnostics.jsonl`. Record identifiers, decisions, and timings in ordinary events. Saved chats also record model payload events by default. Keep credentials out of diagnostics and exclude payload events from exports by default. Check older TOML and chat JSON when adding fields.
 
 ## Verify a change
 

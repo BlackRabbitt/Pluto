@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LOG_BYTES: u64 = 10_000_000;
 static NEXT_TURN: AtomicU64 = AtomicU64::new(1);
 
 pub type LogSender = SyncSender<Entry>;
@@ -30,6 +30,7 @@ pub struct Trace {
     turn: u64,
     chat_id: Option<String>,
     arguments: RandomState,
+    capture_payloads: bool,
 }
 
 impl Trace {
@@ -39,6 +40,18 @@ impl Trace {
             turn: NEXT_TURN.fetch_add(1, Ordering::Relaxed),
             chat_id: chat_id.map(str::to_owned),
             arguments: RandomState::new(),
+            capture_payloads: chat_id.is_some(),
+        }
+    }
+
+    pub fn with_payload_capture(mut self, enabled: bool) -> Self {
+        self.capture_payloads = enabled;
+        self
+    }
+
+    pub fn record_payload(&self, event: &'static str, details: impl FnOnce() -> Value) {
+        if self.capture_payloads {
+            self.record(event, details);
         }
     }
 
@@ -81,6 +94,13 @@ pub fn start(path: PathBuf) -> io::Result<LogSender> {
 
 fn append(path: &Path, log: &mut Option<(File, u64)>, entry: &Entry) -> io::Result<()> {
     let mut line = serde_json::to_vec(entry)?;
+    if line.len() >= MAX_LOG_BYTES as usize {
+        line = serde_json::to_vec(&Entry {
+            details: serde_json::json!({"request": entry.details["request"], "payload_omitted": "exceeds log size limit"}),
+            chat_id: entry.chat_id.clone(),
+            ..*entry
+        })?;
+    }
     line.push(b'\n');
     if log.is_none() {
         fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))?;
@@ -115,6 +135,20 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn saved_chat_traces_capture_payloads_by_default() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let trace = Trace::new(Some(sender.clone()), Some("1234-7-1"));
+        trace.record_payload("model_request_payload", || json!({"request": 1}));
+        let entry = receiver.try_recv().expect("saved chat payload");
+        assert_eq!(entry.chat_id.as_deref(), Some("1234-7-1"));
+        assert_eq!(entry.details["request"], 1);
+
+        Trace::new(Some(sender), None).record_payload("model_request_payload", || {
+            panic!("a trace without a chat must skip payload capture")
+        });
+    }
 
     #[test]
     fn background_writer_records_events_and_rotates_a_full_log() -> anyhow::Result<()> {

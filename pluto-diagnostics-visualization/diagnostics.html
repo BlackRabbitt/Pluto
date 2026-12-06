@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pluto diagnostics</title>
+<style>
+  :root { color-scheme: light dark; font: 16px system-ui; }
+  body { max-width: 72rem; margin: 2rem auto; padding: 0 1rem; }
+  label { display: block; margin-block: 1rem; }
+  details { border-block-start: 1px solid GrayText; padding: .6rem 0; }
+  summary { cursor: pointer; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<h1>Pluto diagnostics</h1>
+<label>JSONL logs <input id="logs" type="file" accept=".jsonl,.ndjson" multiple></label>
+<label>Chat and turn <select id="turn" disabled></select></label>
+<p id="status" role="status">Choose a current or rotated diagnostics log. Files are read in this browser.</p>
+<main id="events"></main>
+<script>
+  const logs = document.querySelector("#logs");
+  const turn = document.querySelector("#turn");
+  const status = document.querySelector("#status");
+  const events = document.querySelector("#events");
+  let groups = new Map();
+
+  turn.addEventListener("change", render);
+  logs.addEventListener("change", async () => {
+    const files = Array.from(logs.files);
+    const contents = await Promise.all(files.map(file => file.text()));
+    groups = new Map();
+    let skipped = 0;
+    for (const content of contents) {
+      for (const line of content.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        try {
+          const entry = JSON.parse(line);
+          if (!Number.isFinite(entry.unix_ms) || typeof entry.event !== "string") {
+            skipped++;
+            continue;
+          }
+          const key = `${entry.chat_id ?? "No chat ID"} · process ${entry.process} · turn ${entry.turn}`;
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push(entry);
+        } catch {
+          skipped++;
+        }
+      }
+    }
+
+    for (const entries of groups.values()) entries.sort((a, b) => a.unix_ms - b.unix_ms);
+    const ordered = [...groups].sort((a, b) => b[1].at(-1).unix_ms - a[1].at(-1).unix_ms);
+    turn.replaceChildren(...ordered.map(([key]) => new Option(key, key)));
+    turn.disabled = !ordered.length;
+    status.textContent = `${groups.size} turns across ${files.length} files. ${skipped} unreadable lines skipped.`;
+    render();
+  });
+
+  function render() {
+    const entries = groups.get(turn.value) ?? [];
+    const start = entries[0]?.unix_ms;
+    events.replaceChildren(...entries.map(entry => {
+      const row = document.createElement("details");
+      const summary = document.createElement("summary");
+      const output = document.createElement("pre");
+      const info = entry.details ?? {};
+      const labels = [
+        info.request != null && `request ${info.request}`,
+        info.call != null && `call ${info.call}`,
+        info.tool,
+        info.action,
+        info.same_as_successful_call != null && `repeats call ${info.same_as_successful_call}`,
+        info.exit_code != null && `exit ${info.exit_code}`,
+      ].filter(Boolean);
+      summary.textContent = [`+${entry.unix_ms - start} ms`, entry.event, ...labels].join(" · ");
+      output.textContent = JSON.stringify(info, null, 2);
+      row.append(summary, output);
+      return row;
+    }));
+  }
+</script>

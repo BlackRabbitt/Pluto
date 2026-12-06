@@ -78,7 +78,7 @@ For example, a terminal step might start a build command that launches compiler 
 
 The worker runs inside Pluto’s existing service. A manual start from Desktop and a scheduled start from cron both submit a job through the private Unix socket. The service saves the job and returns its run ID. The worker claims the saved job and drives it independently of the requesting process.
 
-The layered diagram includes the proposed Planner and Reviewer calls. The Autopilot worker builds both requests under the VM’s `pluto-api` account and sends them to Pluto’s configured model endpoint. The worker loads each skill for its corresponding call and validates the returned plan or review decision. A local terminal command or stdio MCP server launched during execution runs under `pluto-tool`. [Service account](../pluto/vm/pluto.init#L4) · [Tool account and scoped sudo rules](../pluto/vm/setup-vm.sh#L5)
+The [VM architecture](../docs/architecture.md#system-diagram) shows the implemented components. In the proposed Autopilot design, the worker builds the Planner and Reviewer requests under the VM’s `pluto-api` account and sends them to Pluto’s configured model endpoint. The worker loads each skill for its corresponding call and validates the returned plan or review decision. A local terminal command or stdio MCP server launched during execution runs under `pluto-tool`. [Service account](../pluto/vm/pluto.init#L4) · [Tool account and scoped sudo rules](../pluto/vm/setup-vm.sh#L5)
 
 | Component | Responsibility |
 | --- | --- |
@@ -91,6 +91,9 @@ flowchart TB
     subgraph Host["Mac host"]
         Desktop["Pluto Desktop<br/>Chat, jobs, schedules, and VM clock"]
     end
+
+    Model["Configured model endpoint"]
+    RemoteMcp["Configured remote HTTP MCP servers"]
 
     subgraph VM["Alpine VM"]
         subgraph Root["root · service management"]
@@ -105,18 +108,20 @@ flowchart TB
             Socket["Private Unix socket"]
             Chat["Regular chat<br/>Live turn"]
             Store[("Job queue and run state<br/>VM disk")]
-            Worker["Autopilot worker"]
-            Planner["Planner skill<br/>Plan or replan call"]
-            Reviewer["Reviewer skill<br/>Review call"]
+            Worker["Background job worker"]
             Agent["Shared model and tool loop"]
+            Skills["find_skills searches registered skills<br/>load_skill reads instructions"]
+            Mcp["MCP catalog discovered at turn start<br/>find_tools exposes one matching schema"]
+            Settings[("Registered skill metadata and SKILL.md files")]
 
             Socket -->|"Send"| Chat
             Chat <-->|"Live turn"| Agent
             Socket -->|"Submit or query run"| Store
             Store <-->|"Claim job and save checkpoints"| Worker
-            Worker <-->|"Goal or blocker / plan"| Planner
-            Worker <-->|"Evidence / review decision"| Reviewer
-            Worker <-->|"Step or revision / execution results"| Agent
+            Worker <-->|"Run goal / execution results"| Agent
+            Agent <-->|"Skill lookup or load"| Skills
+            Skills --> Settings
+            Agent <-->|"Tool listing and calls"| Mcp
         end
 
         subgraph Tool["pluto-tool · local tool profile"]
@@ -128,10 +133,13 @@ flowchart TB
         OpenRC -->|"Runs service as pluto-api"| Socket
         Socket -->|"Save schedule via scoped crontab command"| Crontab
         Cron -->|"Submits a due goal as pluto-api"| Socket
-        Agent -->|"Scoped sudo launches local tools"| Local
+        Agent -->|"Scoped sudo runs terminal commands"| Local
+        Mcp -->|"Scoped sudo launches stdio servers"| Local
     end
 
     Desktop <-->|"Lima SSH"| Socket
+    Agent <-->|"Messages, available tool schemas, and tool calls"| Model
+    Mcp <-->|"Streamable HTTP"| RemoteMcp
 ```
 
 Use run status to show queued, active, waiting for input, and terminal outcomes in Desktop. Keep status and cancellation available while a job is waiting on the model or a tool. When Desktop disconnects, the job continues while the guest runs. After a guest boot, Pluto recovers eligible work from the disk. Guest commands and stdio MCP servers keep the existing `pluto-tool` account, clean environment, and VM filesystem boundary. Remote MCP services act with their connected accounts’ permissions. [Pluto VM environment](../pluto/vm/README.md#L373) · [Lima plain mode](https://lima-vm.io/docs/config/plain/)

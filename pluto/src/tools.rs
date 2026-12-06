@@ -607,14 +607,6 @@ impl Config {
         }
         Self::inspect_skill(&path)
     }
-
-    pub fn skill_catalog(&self) -> String {
-        self.skills
-            .iter()
-            .map(|(name, skill)| format!("{name} — {}", skill.description))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -1069,8 +1061,16 @@ impl<'a> ToolSet<'a> {
         }
         if !self.config.skills.is_empty() {
             tools.push(function(
+                "find_skills",
+                "Find registered skills for a specialized workflow you need. Search with a short action phrase or an exact skill name. Review the matches and use load_skill to read the chosen skill.",
+                json!({
+                    "type":"object","properties":{"query":{"type":"string"}},
+                    "required":["query"],"additionalProperties":false
+                }),
+            ));
+            tools.push(function(
                 "load_skill",
-                "Read the instructions and installed directory of a skill by its catalog name.",
+                "Read the instructions and installed directory of a skill by its exact registered name.",
                 json!({
                     "type":"object","properties":{"name":{"type":"string"}},
                     "required":["name"],"additionalProperties":false
@@ -1103,6 +1103,57 @@ impl<'a> ToolSet<'a> {
 
     pub fn needs_discovery(&self, name: &str, active_mcp_tools: &BTreeSet<String>) -> bool {
         self.remote.contains_key(name) && !active_mcp_tools.contains(name)
+    }
+
+    fn find_skills(&self, args: Value) -> Result<String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query {
+            query: String,
+        }
+
+        let query: Query = serde_json::from_value(args)?;
+        let query = query.query.trim();
+        ensure!(
+            search_words(query).next().is_some(),
+            "Enter a skill name or an action to find"
+        );
+        let match_entry =
+            |name: &String, skill: &Skill| json!({"name": name, "description": skill.description});
+        let skills = &self.config.skills;
+        if let Some((name, skill)) = skills.get_key_value(query).or_else(|| {
+            skills
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(query))
+        }) {
+            return Ok(json!({"matches": [match_entry(name, skill)]}).to_string());
+        }
+
+        let lower = query.to_lowercase();
+        let terms = ranking_words(&lower).collect();
+        let documents: Vec<_> = skills
+            .iter()
+            .map(|(name, skill)| {
+                (
+                    name,
+                    skill,
+                    SearchDocument::new(name, name, &skill.description),
+                )
+            })
+            .collect();
+        let search = SearchStatistics::from_documents(documents.iter().map(|(_, _, doc)| doc));
+        let mut ranked: Vec<_> = documents
+            .iter()
+            .map(|(name, skill, doc)| (search.score(doc, &terms), *name, *skill))
+            .filter(|(score, _, _)| *score > 0.0)
+            .collect();
+        ranked.sort_by(|first, second| second.0.total_cmp(&first.0).then(first.1.cmp(second.1)));
+        let matches: Vec<_> = ranked
+            .into_iter()
+            .take(3)
+            .map(|(_, name, skill)| match_entry(name, skill))
+            .collect();
+        Ok(json!({"matches": matches}).to_string())
     }
 
     pub fn find_tools(&self, args: Value, found: &mut BTreeSet<String>) -> Result<String> {
@@ -1202,6 +1253,10 @@ impl<'a> ToolSet<'a> {
                 name: "MCP tool discovery".into(),
                 action: Some("Find a matching tool".into()),
             },
+            "find_skills" => ToolActivity {
+                name: "Skill discovery".into(),
+                action: Some("Find matching skills".into()),
+            },
             "load_skill" => ToolActivity {
                 name: args["name"]
                     .as_str()
@@ -1231,6 +1286,7 @@ impl<'a> ToolSet<'a> {
                 )
                 .await
             }
+            "find_skills" => self.find_skills(args),
             "load_skill" => {
                 let name = args["name"].as_str().context("Expected a skill name")?;
                 let skill = self

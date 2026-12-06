@@ -206,7 +206,14 @@ def model(request):
     assert "You are Pluto" in request["messages"][0]["content"]
     names = [tool["function"]["name"] for tool in request["tools"]]
     messages = [item for item in request["messages"] if item["role"] == "tool"]
-    assert "Notes for the fixture" in request["messages"][0]["content"]
+    assert "Notes for the fixture" not in request["messages"][0]["content"]
+    assert "find_skills" in names
+    if not messages:
+        return tool_call(0, "find_skills", {"query": "fixture notes"})
+    assert json.loads(messages[0]["content"]) == {
+        "matches": [{"name": "notes", "description": "Notes for the fixture"}],
+    }
+    messages = messages[1:]
     if not messages:
         name, arguments = "load_skill", {"name": "notes"}
     elif len(messages) == 1:
@@ -228,7 +235,7 @@ def model(request):
     else:
         assert len(messages) == 6 and "declined" in messages[-1]["content"]
         return {"choices": [{"message": {"role": "assistant", "content": "Pluto fixture passed"}}]}
-    return tool_call(len(messages), name, arguments)
+    return tool_call(len(messages) + 1, name, arguments)
 
 
 class Handler(BaseHTTPRequestHandler):

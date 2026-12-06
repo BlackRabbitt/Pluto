@@ -13,6 +13,8 @@ The walkthrough below uses standalone mode. In VM mode, connect to the instance 
 
 Type `/` at the start of the message box to pick a skill or MCP tool. Filter by typing, then click a result or use **↑**, **↓**, and **Enter**. Type `/` again to add more skills or MCP tools before writing your request. Use **×** to remove a selection. Selections apply to the next message you send.
 
+Pluto preloads the instructions for selected skills and exposes the schemas for selected MCP tools. You can also describe the task in the message. Pluto can search registered skill names and descriptions with `find_skills` and load the instructions with `load_skill`. For larger MCP catalogs, it can expose a matching tool schema with `find_tools`. [Model-facing capabilities](architecture.md#what-the-model-can-call)
+
 ### Add or update a skill
 
 1. Install the skill’s CLI separately and make sure Pluto can find it on your PATH.
@@ -24,7 +26,7 @@ Pluto passes arguments directly to the executable. Pipes and redirects require a
 | What changed | What to do |
 | --- | --- |
 | Instructions in `SKILL.md` | Save the file in place. Pluto reads it the next time it loads the skill, even in the same chat. |
-| Description | Add the same file again and click **Save settings** to refresh what the model sees in the skill catalog. |
+| Description | Add the same file again and click **Save settings** to refresh the description used by skill search. |
 | Name or path | Remove the old entry, add the updated one, and save. |
 | Files in a GitHub repo | Update your local copy, then follow the row for what changed. |
 

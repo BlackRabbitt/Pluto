@@ -576,16 +576,55 @@ pub(super) fn chat_transcript(
         });
 }
 
-pub(super) fn chat_title(ui: &mut egui::Ui, id: Option<&str>) {
-    ui.heading("Chat");
-    if let Some(id) = id
-        && ui
-            .small_button("Copy chat ID")
-            .on_hover_text("Use the chat ID to find its diagnostic events")
-            .clicked()
-    {
-        ui.ctx().copy_text(id.to_owned());
+pub(super) fn chat_toolbar(
+    ui: &mut egui::Ui,
+    id: Option<&str>,
+    actions: impl FnOnce(&mut egui::Ui),
+) {
+    let actions = |ui: &mut egui::Ui| {
+        actions(ui);
+        if let Some(id) = id
+            && ui
+                .small_button("Copy chat ID")
+                .on_hover_text("Copy the identifier for this saved chat")
+                .clicked()
+        {
+            ui.ctx().copy_text(id.to_owned());
+        }
+    };
+
+    if ui.available_width() >= 440.0 {
+        ui.horizontal(|ui| {
+            ui.heading("Chat");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), actions);
+        });
+    } else {
+        ui.heading("Chat");
+        ui.horizontal_wrapped(actions);
     }
+    ui.add_space(4.0);
+}
+
+pub(super) fn chat_archive_button(ui: &mut egui::Ui, archived: bool, enabled: bool) -> bool {
+    let label = if archived {
+        "Restore chat"
+    } else {
+        "Archive chat"
+    };
+    ui.add_enabled(enabled, egui::Button::new(label).small())
+        .clicked()
+}
+
+pub(super) fn chat_status_bar(ui: &mut egui::Ui, status: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(status);
+        });
+    ui.add_space(4.0);
 }
 
 pub(super) fn thinking_picker(
@@ -644,7 +683,7 @@ pub(super) fn context_usage(
             };
             ui.add(
                 egui::ProgressBar::new(fraction.min(1.0) as f32)
-                    .desired_width(112.0)
+                    .desired_width(72.0)
                     .fill(fill),
             )
             .on_hover_text(&details);

@@ -20,9 +20,9 @@ use agent::{
 };
 use anyhow::{Context, Result};
 use chat_ui::{
-    ChatActivity, ChatComposer, PickerCatalog, chat_list, chat_progress, chat_title,
-    chat_transcript, chat_warning, context_usage, model_retry_ui, saved_approval_list,
-    thinking_picker, tool_approval_dialog,
+    ChatActivity, ChatComposer, PickerCatalog, chat_archive_button, chat_list, chat_progress,
+    chat_status_bar, chat_toolbar, chat_transcript, chat_warning, context_usage, model_retry_ui,
+    saved_approval_list, thinking_picker, tool_approval_dialog,
 };
 use eframe::egui::{self, Color32, Frame, Margin, RichText, Stroke, TextEdit};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
@@ -1540,19 +1540,24 @@ impl Desktop {
     }
 
     fn chat_heading(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            chat_title(ui, self.active_chat.as_deref().and_then(ChatStore::chat_id));
-            ui.label(
-                RichText::new(self.config.models.mode.label())
-                    .small()
-                    .weak(),
-            );
-            if self.diagnostics.is_some()
-                && self.active_chat.is_some()
-                && ui.link("Diagnostics").clicked()
-            {
-                self.diagnostics_view = Some(Default::default());
+        let chat_id = self
+            .active_chat
+            .as_deref()
+            .and_then(ChatStore::chat_id)
+            .map(str::to_owned);
+        chat_toolbar(ui, chat_id.as_deref(), |ui| {
+            if self.active_chat.is_some() {
+                if self.diagnostics.is_some() && ui.small_button("Diagnostics").clicked() {
+                    self.diagnostics_view = Some(Default::default());
+                }
+                if chat_archive_button(ui, self.active_chat_is_archived(), !self.busy) {
+                    self.move_active_chat();
+                }
             }
+        });
+        chat_status_bar(ui, |ui| {
+            ui.weak(self.config.models.mode.label());
+            self.context_usage_ui(ui);
             let Some(connection) = self.discovery_connection.clone() else {
                 return;
             };
@@ -1596,7 +1601,6 @@ impl Desktop {
                 self.start_capabilities_lookup(ui, connection);
             }
         });
-        self.context_usage_ui(ui);
     }
 
     fn start_capabilities_lookup(&mut self, ui: &egui::Ui, connection: Connection) {
@@ -1911,19 +1915,6 @@ impl Desktop {
                 .clicked()
             {
                 self.open_chat(None);
-            }
-            if !self.settings && self.active_chat.is_some() {
-                let label = if self.active_chat_is_archived() {
-                    "Restore chat"
-                } else {
-                    "Archive chat"
-                };
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new(label))
-                    .clicked()
-                {
-                    self.move_active_chat();
-                }
             }
             self.saved_chats_ui(ui);
             tool_counts_ui(ui, self.config.skills.len(), self.config.mcp.len());

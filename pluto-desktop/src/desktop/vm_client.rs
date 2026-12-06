@@ -1,7 +1,7 @@
 use super::{
     ApprovalDecision, ApprovalRequest, ChatActivity, ChatComposer, CommonMarkCache, Desktop,
-    Lookup, PickerCatalog, chat_list, chat_title, chat_transcript, context_usage, egui, field,
-    thinking_picker, tool_approval_dialog,
+    Lookup, PickerCatalog, chat_archive_button, chat_list, chat_status_bar, chat_toolbar,
+    chat_transcript, context_usage, egui, field, thinking_picker, tool_approval_dialog,
     vm_files::{VmFiles, import_skill},
     vm_jobs::{JobChat, VmJobs},
     vm_packages::{VmPackages, install_package, resolve_chat_install},
@@ -872,26 +872,6 @@ impl VmClient {
         {
             self.new_chat();
         }
-        if self.archived.is_some()
-            && self.page == VmPage::Chat
-            && let Some(chat_id) = &self.chat_id
-        {
-            let archive = !self.archived_chat();
-            let label = if archive {
-                "Archive chat"
-            } else {
-                "Restore chat"
-            };
-            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                self.request(
-                    Request::MoveChat {
-                        chat_id: chat_id.clone(),
-                        archive,
-                    },
-                    ui.ctx(),
-                );
-            }
-        }
         let selected = chat_list(
             ui,
             self.chats
@@ -1124,8 +1104,43 @@ impl VmClient {
     }
 
     fn chat_heading(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            chat_title(ui, self.chat_id.as_deref());
+        let chat_id = self.chat_id.clone();
+        chat_toolbar(ui, chat_id.as_deref(), |ui| {
+            if let Some(chat_id) = &chat_id {
+                if ui.small_button("Diagnostics").clicked() {
+                    self.diagnostics = Default::default();
+                    self.page = VmPage::Diagnostics;
+                }
+                let archived = self.archived_chat();
+                if self.archived.is_some()
+                    && chat_archive_button(ui, archived, self.ready && !self.busy)
+                {
+                    self.request(
+                        Request::MoveChat {
+                            chat_id: chat_id.clone(),
+                            archive: !archived,
+                        },
+                        ui.ctx(),
+                    );
+                }
+            }
+        });
+        chat_status_bar(ui, |ui| {
+            let connection = if self.ready {
+                "VM connected"
+            } else {
+                "VM disconnected"
+            };
+            ui.weak(connection).on_hover_text(&self.instance);
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Reconnect").small())
+                .on_hover_text(&self.instance)
+                .clicked()
+            {
+                self.resources = Lookup::Idle;
+                self.reconnect(ui.ctx());
+            }
+            ui.separator();
             let mut refresh = false;
             match &self.capabilities {
                 Lookup::Loading(_) => {
@@ -1163,35 +1178,21 @@ impl VmClient {
             if refresh && self.ready && !self.busy {
                 self.load_capabilities(ui.ctx());
             }
-            if ui
-                .add_enabled(!self.busy, egui::Button::new("Reconnect"))
-                .on_hover_text(&self.instance)
-                .clicked()
-            {
-                self.resources = Lookup::Idle;
-                self.reconnect(ui.ctx());
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.chat_id.is_some() && ui.link("Diagnostics").clicked() {
-                    self.diagnostics = Default::default();
-                    self.page = VmPage::Diagnostics;
-                }
-            });
+            let capabilities = match &self.capabilities {
+                Lookup::Complete(Ok(caps)) => (caps.provider, caps.context_window),
+                _ => (None, None),
+            };
+            let (provider, window) = self
+                .switched_model
+                .map(|(provider, window)| (Some(provider), window))
+                .unwrap_or(capabilities);
+            context_usage(
+                ui,
+                provider != Some(Provider::LlamaCpp),
+                window,
+                self.context_usage,
+            );
         });
-        let capabilities = match &self.capabilities {
-            Lookup::Complete(Ok(caps)) => (caps.provider, caps.context_window),
-            _ => (None, None),
-        };
-        let (provider, window) = self
-            .switched_model
-            .map(|(provider, window)| (Some(provider), window))
-            .unwrap_or(capabilities);
-        context_usage(
-            ui,
-            provider != Some(Provider::LlamaCpp),
-            window,
-            self.context_usage,
-        );
     }
 
     fn chat_update(&mut self, update: ChatUpdate) {
@@ -1914,6 +1915,10 @@ mod tests {
         };
         let output = render(&mut desktop);
         assert!(visible(&output, "Copy chat ID"));
+        assert!(visible(&output, "Diagnostics"));
+        assert!(visible(&output, "Archive chat"));
+        assert!(visible(&output, "VM connected"));
+        assert!(!visible(&output, "Restore chat"));
         assert!(visible(&output, "report-skill"));
         desktop.archived = Some(vec![ChatSummary {
             id: "saved".into(),
@@ -1921,6 +1926,8 @@ mod tests {
         }]);
         let output = render(&mut desktop);
         assert!(visible(&output, "Archived chat · Restore it to continue"));
+        assert!(visible(&output, "Restore chat"));
+        assert!(!visible(&output, "Archive chat"));
         assert!(!visible(&output, "Send"));
         Ok(())
     }

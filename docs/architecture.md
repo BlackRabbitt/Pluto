@@ -77,6 +77,8 @@ flowchart TB
 | Registered skills | `find_skills` and `load_skill` when skills are registered. Picker selections preload their instructions. | `find_skills` returns up to three names and descriptions. `load_skill` returns the full instructions for a registered name. |
 | MCP tools | `find_tools` when discovered tools exist. Explicitly selected tools are callable immediately. Without a selection, all discovered schemas are available up front when there are at most three tools and 8 KiB of definitions. | `find_tools` makes the best match callable on the next model request. Pluto lists tools from configured servers at turn start. |
 
+Pluto prepares separate in-memory BM25 search data for registered skills and discovered MCP tools at turn startup. Searches in the same turn reuse it. [BM25 search data](../research/TOOL_DISCOVERY.md#bm25-search-data-in-memory)
+
 ## Diagram revisions
 
 When the diagram’s components, connections, or implementation status change, increment its revision and add a row below. Keep the research copy in sync. Git retains the previous diagram for each committed revision.

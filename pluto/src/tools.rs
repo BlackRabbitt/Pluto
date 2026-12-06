@@ -819,7 +819,9 @@ pub struct ToolSet<'a> {
     config: &'a Config,
     servers: Vec<RunningService<RoleClient, ()>>,
     remote: BTreeMap<String, RemoteTool>,
-    search: SearchStatistics,
+    mcp_search: SearchStatistics,
+    skill_documents: Vec<(&'a String, &'a Skill, SearchDocument)>,
+    skill_search: SearchStatistics,
 }
 
 const EAGER_MCP_TOOL_LIMIT: usize = 3;
@@ -925,11 +927,26 @@ fn terminal_activity(args: &Value) -> ToolActivity {
 
 impl<'a> ToolSet<'a> {
     pub async fn connect(config: &'a Config, mut warning: impl FnMut(String)) -> Self {
+        let skill_documents: Vec<_> = config
+            .skills
+            .iter()
+            .map(|(name, skill)| {
+                (
+                    name,
+                    skill,
+                    SearchDocument::new(name, name, &skill.description),
+                )
+            })
+            .collect();
+        let skill_search =
+            SearchStatistics::from_documents(skill_documents.iter().map(|(_, _, doc)| doc));
         let mut set = Self {
             config,
             servers: Vec::new(),
             remote: BTreeMap::new(),
-            search: SearchStatistics::default(),
+            mcp_search: SearchStatistics::default(),
+            skill_documents,
+            skill_search,
         };
         let mut requests = tokio::task::JoinSet::new();
         let workspace = config.vm_tools.then_some(&config.workspace);
@@ -1002,7 +1019,8 @@ impl<'a> ToolSet<'a> {
                 Err(error) => warning(format!("{name}: {error:#}")),
             }
         }
-        set.search = SearchStatistics::from_documents(set.remote.values().map(|tool| &tool.search));
+        set.mcp_search =
+            SearchStatistics::from_documents(set.remote.values().map(|tool| &tool.search));
         set
     }
 
@@ -1131,20 +1149,10 @@ impl<'a> ToolSet<'a> {
 
         let lower = query.to_lowercase();
         let terms = ranking_words(&lower).collect();
-        let documents: Vec<_> = skills
+        let mut ranked: Vec<_> = self
+            .skill_documents
             .iter()
-            .map(|(name, skill)| {
-                (
-                    name,
-                    skill,
-                    SearchDocument::new(name, name, &skill.description),
-                )
-            })
-            .collect();
-        let search = SearchStatistics::from_documents(documents.iter().map(|(_, _, doc)| doc));
-        let mut ranked: Vec<_> = documents
-            .iter()
-            .map(|(name, skill, doc)| (search.score(doc, &terms), *name, *skill))
+            .map(|(name, skill, doc)| (self.skill_search.score(doc, &terms), *name, *skill))
             .filter(|(score, _, _)| *score > 0.0)
             .collect();
         ranked.sort_by(|first, second| second.0.total_cmp(&first.0).then(first.1.cmp(second.1)));
@@ -1188,7 +1196,7 @@ impl<'a> ToolSet<'a> {
                 best = Some((f64::INFINITY, alias, tool));
                 break;
             }
-            let score = self.search.score(&tool.search, &terms);
+            let score = self.mcp_search.score(&tool.search, &terms);
             if score > 0.0
                 && best
                     .as_ref()

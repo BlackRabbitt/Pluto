@@ -24,6 +24,14 @@ Revisit ranking after [cross-chat tool memory](#adaptive-discovery-across-chats)
 - Without a picker selection, Pluto exposes the catalog up front when it fits within three tools and 8 KiB of definitions. An explicit selection exposes the selected schemas. For `find_tools`, Pluto prioritizes exact names, then ranks names and descriptions with BM25 and gives matching server and tool names extra weight. It returns up to one match, whose schema becomes available on the next model request. [Initial selection](../pluto/src/agent.rs#L179) · [Schema budget](../pluto/src/tools.rs#L993) · [Ranking](../pluto/src/tools.rs#L1074) · [Schema activation](../pluto/src/agent.rs#L589)
 - The picker has stable server and tool names and filters their display labels. Its current response carries names and warnings. Ranking by description in the picker would require returning compact metadata. MCP already exposes tool names, optional titles, and descriptions through its paginated list operation. [Picker filter](../pluto-desktop/src/desktop/chat_ui.rs#L59) · [MCP tool listing](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#listing-tools)
 
+### BM25 search data in memory
+
+At turn startup, Pluto builds and stores search data for both catalogs in the turn’s `ToolSet`. Skills come from registered settings. MCP tools come from the servers’ tool listings. Each entry has a `SearchDocument` with term counts from its name and description, a count of retained words, and a set of name words used for the match boost. MCP also includes the server name in that boost. Each catalog has its own `SearchStatistics`, which stores average document length and a weight for each term based on how many entries contain it. [Search data and scoring](../pluto/src/tools.rs#L717) · [Turn setup](../pluto/src/tools.rs#L927)
+
+BM25 gives rarer terms more weight, limits the benefit of repeating a word, and adjusts for document length. For example, a search for “render video” can give “render” more weight if it occurs in fewer skill descriptions than “video.” Exact names take priority. For other queries, Pluto tokenizes the query and scores entries against the prepared data. Repeated searches reuse that data until the turn ends.
+
+The prepared data stays inside Pluto. Skill search sends matching names and descriptions to the model, and full instructions are read when a skill loads. MCP search makes the best match’s schema callable on the next model request.
+
 ## Default VM commands and workflow dependencies
 
 Pluto provisions a small general-purpose CLI baseline on Alpine. BusyBox provides the shell and common utilities, including `cat`, `wget`, and `tar`. VM setup installs `zip`, `unzip`, `git`, `curl`, `ripgrep`, `python3`, `nodejs`, `npm`, and `jq`. Fresh VMs get these packages at creation, and existing guests pick them up when upgraded through the same setup script. [VM provisioning](../pluto/vm/setup-vm.sh)

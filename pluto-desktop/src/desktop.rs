@@ -1546,7 +1546,7 @@ impl Desktop {
             .and_then(ChatStore::chat_id)
             .map(str::to_owned);
         chat_toolbar(ui, chat_id.as_deref(), |ui| {
-            if self.active_chat.is_some() {
+            if chat_id.is_some() {
                 if self.diagnostics.is_some() && ui.small_button("Diagnostics").clicked() {
                     self.diagnostics_view = Some(Default::default());
                 }

@@ -1,6 +1,6 @@
 # Lightweight MCP tool discovery in Pluto
 
-[Development guide](../DEVELOPMENT.md#code-map) · [Offline ranking pilot](tool-discovery-pilot.py)
+[Development guide](../DEVELOPMENT.md#code-map) · [Offline ranking pilot](tool-discovery-pilot.py) · [Conversation memory research](MEMORY.md)
 
 ## Research question
 

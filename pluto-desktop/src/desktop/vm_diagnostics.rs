@@ -251,9 +251,6 @@ impl VmDiagnostics {
                         ui.selectable_value(selected, i, format!("{} · {preview}", i + 1));
                     }
                 });
-            if let Some((_, text)) = history.messages().get(*selected) {
-                ui.label(text);
-            }
         }
         let mut turns = Vec::new();
         for entry in &snapshot.entries {
@@ -264,12 +261,17 @@ impl VmDiagnostics {
                 }
             }
         }
-        if !self.all_messages && turns.is_empty() {
-            ui.weak("No linked events for this message in this log. Use All messages to see unlinked events.");
-            return;
-        }
-        let mut visible = 0;
         egui::ScrollArea::vertical().show(ui, |ui| {
+            if !self.all_messages {
+                if let Some((_, text)) = history.messages().get(*selected) {
+                    ui.add(egui::Label::new(text).wrap());
+                }
+                if turns.is_empty() {
+                    ui.weak("No linked events for this message in this log. Use All messages to see unlinked events.");
+                    return;
+                }
+            }
+            let mut visible = 0;
             for (index, entry) in snapshot.entries.iter().enumerate() {
                 if (!self.all_messages && !turns.contains(&(&entry["process"], &entry["turn"])))
                     || self

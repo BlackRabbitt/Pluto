@@ -11,11 +11,39 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ToolRun {
+    pub call_id: String,
+    pub tool: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    pub args: serde_json::Value,
+    pub status: ToolRunStatus,
+    pub result: serde_json::Value,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRunStatus {
+    Succeeded,
+    Failed,
+    Skipped,
+}
+
+#[derive(Default)]
+pub struct TurnMemory {
+    pub previous: Vec<ToolRun>,
+    pub current: Vec<ToolRun>,
+}
+
 #[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct ChatHistory {
     messages: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     timestamps: Vec<Option<DateTime<Utc>>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    tool_runs: std::collections::BTreeMap<usize, Vec<ToolRun>>,
 }
 
 impl ChatHistory {
@@ -23,6 +51,32 @@ impl ChatHistory {
         self.timestamps.resize(self.messages.len(), None);
         self.messages.push((role.into(), content));
         self.timestamps.push(Some(Utc::now()));
+    }
+
+    pub fn remember_tool_runs(&mut self, runs: Vec<ToolRun>) {
+        if !runs.is_empty()
+            && let Some(index) = self.messages.iter().rposition(|(role, _)| role == "user")
+        {
+            self.tool_runs.insert(index, runs);
+        }
+    }
+
+    /// Build memory after appending the new user message.
+    pub fn turn_memory(&self) -> TurnMemory {
+        let previous = self
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, (role, _))| role == "user")
+            .nth(1)
+            .and_then(|(index, _)| self.tool_runs.get(&index))
+            .cloned()
+            .unwrap_or_default();
+        TurnMemory {
+            previous,
+            current: Vec::new(),
+        }
     }
 
     pub fn messages(&self) -> &[(String, String)] {

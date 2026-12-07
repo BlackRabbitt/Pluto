@@ -69,6 +69,21 @@ def model(request):
     assert abs((datetime.now(timezone.utc) - local_time).total_seconds()) < 60
     assert any(line.startswith("Local time zone: ") and line.removeprefix("Local time zone: ").strip()
                for line in system_prompt.splitlines())
+    if request["model"] == "tool-memory-fixture":
+        messages = request["messages"]
+        if messages[-1]["role"] == "user" and messages[-1]["content"] == "Recall":
+            assert "Previous user turn tool records" in system_prompt
+            assert '"purpose":"Wait briefly for this test"' in system_prompt
+            assert '"status":"succeeded"' in system_prompt
+            assert '"exit_code":0' in system_prompt
+            return {"choices": [{"message": {"content": "Recalled"}}]}
+        if messages[-1]["role"] == "user":
+            return tool_call(1, "terminal", {
+                "command": "/bin/sleep", "args": ["0"], "_pluto_purpose": "Wait briefly for this test"
+            })
+        result = json.loads(messages[-1]["content"])
+        assert result["exit_code"] == 0
+        return {"choices": [{"message": {"content": "Completed"}}]}
     if request["model"] in ("model-retry-fixture", "rate-limited-fixture", "fallback-ready",
                             "local-rate-limited", "local-resume"):
         messages = request["messages"][1:]

@@ -15,7 +15,7 @@ Pluto's strongest observation so far is that an explicit previous-turn record ac
 | Layer | Current behavior |
 | --- | --- |
 | Live turn | Pluto starts with system instructions and chat history. Each model tool request and its result stay in the model's message list for the running turn. Results are linked by call ID and individually bounded. A final text reply ends the turn. [Agent loop](../pluto/src/agent.rs) |
-| Saved chat | The chat stores a title, message text, and timestamps. The next turn can see earlier user and assistant text. The chat format has no saved tool-result array or topic index. [Chat history](../pluto/src/history.rs) |
+| Saved chat | The chat stores a title, message text, and timestamps. The next turn sees earlier user and assistant text, plus up to 4 KiB of compact tool records from the immediately preceding user turn. Records carry call IDs, arguments, execution status, results, and purpose when supplied. [Chat history](../pluto/src/history.rs) |
 | Tool and skill discovery | `find_tools` searches the current MCP catalog by exact name and BM25. The selected schema becomes available on the following model request. `find_skills` searches registered skills, and `load_skill` supplies the instructions. Selection in the picker can preload a skill or expose a tool. [Discovery research](TOOL_DISCOVERY.md#what-pluto-does-today) |
 | Model transport | llama.cpp, Ollama, and OpenAI-compatible integrations share the Chat Completions request builder. Pluto controls which messages and tool schemas go into the request. The live function-call exchange uses the provider's assistant call and linked tool result. [Request builder](../pluto/src/providers/mod.rs) |
 | Observability | The agent records message roles, active and repeated user-message positions, tool result references, model decisions, normalized duplicate matches, and terminal exit information. A background writer appends JSONL and rotates at 10 MB. VM Desktop Diagnostics links events to chat messages, reads the current log, offers export when a previous log exists, and supports opt-in request and response payload capture. [Agent events](../pluto/src/agent.rs) · [Writer](../pluto/src/diagnostics.rs) · [Desktop view](../pluto-desktop/src/desktop/vm_diagnostics.rs) |
@@ -54,13 +54,13 @@ Current request: run terminal sleep for 2 sec, once.
 
 This is evidence that the combined context can work. It changes the structure, sentence wording, and explicit count, and removes the exact duplicate user-message text. Model variation is another possible explanation. The experiment leaves the relative contribution of each change open.
 
-## Proposed implementation
+## Tool-run memory and proposed extensions
 
 ### Record the outcome and the evidence
 
-During a turn, keep the current tool results available to the model. For long turns, compact older exchanges only when the facts needed for subsequent work can survive. For a sequence of status polls, preserve meaningful transitions, the latest state, the run ID, and any blocker. Keep the latest live exchanges in the provider's native format.
+Pluto keeps current tool results available to the model during the turn. Future compaction of long turns should preserve the facts needed for subsequent work. For a sequence of status polls, preserve meaningful transitions, the latest state, the run ID, and any blocker. Keep the latest live exchanges in the provider's native format.
 
-After the turn, save a compact, ordered array of terminal, skill, and MCP calls with the turn in the chat. Each call records what it did, optional purpose, relevant arguments, and the outcome. The turn records its goal and open work. Use evidence references for the facts that establish a completion or a blocker. An execution can return successfully while reporting a failed job.
+After the turn, Pluto saves a compact, ordered array of tool calls keyed by user message in the chat. Each call records what it did, optional purpose, arguments, and the outcome. Goal summaries, evidence references, and a topic index are proposed extensions. An execution can return successfully while reporting a failed job.
 
 ```json
 {
@@ -80,7 +80,7 @@ After the turn, save a compact, ordered array of terminal, skill, and MCP calls 
 }
 ```
 
-This illustrative record uses the first sleep's measured duration. Its topic links and call ID are examples. A new request can reuse the command while getting its own execution and completion state.
+This illustrative record uses the first sleep's measured duration. It includes proposed goal and topic metadata alongside the implemented tool fields. A new request can reuse the command while getting its own execution and completion state.
 
 ### Route on arrival, update in the background
 

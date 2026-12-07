@@ -8,7 +8,7 @@ use pluto::{
         Response, read_message, write_message,
     },
     diagnostics::{self, LogSender, Trace},
-    history::{ChatEntry, ChatHistory, ChatStore},
+    history::{ChatEntry, ChatHistory, ChatStore, TurnMemory},
     model_fallback::ModelCooldowns,
     packages::PackageOutcome,
     providers::{Provider, ThinkingSetting},
@@ -680,6 +680,7 @@ impl Service {
         entries.insert(0, entry);
         let chats = Some(chat_summaries(entries));
         let messages = history.messages().to_vec();
+        let mut memory = history.turn_memory();
         write_message(
             output,
             &Response::History {
@@ -704,6 +705,7 @@ impl Service {
                 &trace,
                 input,
                 output,
+                &mut memory,
             )
             .await;
         trace.record(
@@ -711,7 +713,14 @@ impl Service {
             || serde_json::json!({"reply_returned": answer.is_ok()}),
         );
         let mut history = store.read(&path)?;
-        history.push("assistant", answer?);
+        history.remember_tool_runs(memory.current);
+        match answer {
+            Ok(answer) => history.push("assistant", answer),
+            Err(error) => {
+                store.save(Some(&path), &history)?;
+                return Err(error);
+            }
+        }
         store.save(Some(&path), &history)?;
         write_message(
             output,
@@ -742,12 +751,13 @@ impl Service {
         trace: &Trace,
         input: &mut (impl AsyncBufRead + Unpin),
         output: &mut (impl AsyncWrite + Unpin),
+        memory: &mut TurnMemory,
     ) -> Result<String> {
         let (events, mut incoming) = mpsc::unbounded_channel();
         let emit = |event| {
             let _ = events.send(event);
         };
-        let turn = agent::chat(
+        let turn = agent::chat_with_memory(
             config.clone(),
             messages,
             thinking,
@@ -756,6 +766,7 @@ impl Service {
             &self.cooldowns,
             trace,
             emit,
+            memory,
         );
         tokio::pin!(turn);
         let mut approvals = config;

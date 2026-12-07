@@ -1185,6 +1185,7 @@ impl Desktop {
         self.persist_chat();
         let config = self.config.clone();
         let history = self.history.messages().to_vec();
+        let mut memory = self.history.turn_memory();
         let thinking = self.thinking_setting.clone();
         let cooldowns = self.model_cooldowns.clone();
         let sender = self.sender.clone();
@@ -1196,15 +1197,23 @@ impl Desktop {
                 let _ = sender.send(event);
                 context.request_repaint();
             };
-            let result = agent::chat(
-                config, history, thinking, selection, None, &cooldowns, &trace, emit,
+            let result = agent::chat_with_memory(
+                config,
+                history,
+                thinking,
+                selection,
+                None,
+                &cooldowns,
+                &trace,
+                emit,
+                &mut memory,
             )
             .await;
             trace.record(
                 "turn_finished",
                 || serde_json::json!({"reply_returned": result.is_ok()}),
             );
-            emit(Event::Finished(result));
+            emit(Event::Finished(result, memory.current));
         });
     }
 
@@ -1873,19 +1882,21 @@ impl eframe::App for Desktop {
                     self.context_usage = tokens;
                 }
                 Event::Usage { .. } => {}
-                Event::Finished(result) => {
+                Event::Finished(result, tool_runs) => {
                     self.busy = false;
                     self.status = ChatStatus::Idle;
                     self.tool_progress = None;
                     self.chat_activity.stop_review();
+                    self.chat_dirty |= !tool_runs.is_empty();
+                    self.history.remember_tool_runs(tool_runs);
                     match result {
                         Ok(answer) => {
                             self.history.push("assistant", answer);
                             self.chat_dirty = true;
-                            self.persist_chat();
                         }
                         Err(error) => self.status = ChatStatus::Error(format!("{error:#}")),
                     }
+                    self.persist_chat();
                 }
             }
         }

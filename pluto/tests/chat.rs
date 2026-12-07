@@ -79,6 +79,68 @@ async fn http_fixture(script: &Path) -> Result<(Child, u16)> {
 }
 
 #[tokio::test]
+async fn chat_replays_saved_tool_runs_as_historical_context() -> Result<()> {
+    use pluto::history::{ChatHistory, ToolRunStatus};
+
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture.py");
+    let (_http, port) = http_fixture(&script).await?;
+    let config = Config {
+        models: model_settings(
+            Provider::OpenAiCompatible,
+            format!("http://127.0.0.1:{port}/v1"),
+            "tool-memory-fixture".into(),
+        ),
+        auto_approve_tools: true,
+        ..Config::default()
+    };
+    let mut history: ChatHistory =
+        serde_json::from_str(r#"{"messages":[["user","Wait briefly"]]}"#)?;
+    let mut memory = history.turn_memory();
+    let answer = agent::chat_with_memory(
+        config.clone(),
+        history.messages().to_vec(),
+        None,
+        TurnSelection::default(),
+        None,
+        &ModelCooldowns::default(),
+        &Trace::default(),
+        |_| {},
+        &mut memory,
+    )
+    .await?;
+    assert_eq!(answer, "Completed");
+    assert_eq!(memory.current.len(), 1);
+    let run = &memory.current[0];
+    assert_eq!(run.call_id, "call_1");
+    assert_eq!(run.status, ToolRunStatus::Succeeded);
+    assert_eq!(run.purpose.as_deref(), Some("Wait briefly for this test"));
+    assert_eq!(run.args, json!({"command": "/bin/sleep", "args": ["0"]}));
+    history.remember_tool_runs(memory.current);
+    history.push("assistant", answer);
+    let mut history: ChatHistory = serde_json::from_str(&serde_json::to_string(&history)?)?;
+    history.push("user", "Recall".into());
+    let mut memory = history.turn_memory();
+    let answer = agent::chat_with_memory(
+        config,
+        history.messages().to_vec(),
+        None,
+        TurnSelection::default(),
+        None,
+        &ModelCooldowns::default(),
+        &Trace::default(),
+        |_| {},
+        &mut memory,
+    )
+    .await?;
+    assert_eq!(answer, "Recalled");
+    assert!(memory.current.is_empty());
+    history.push("assistant", answer);
+    history.push("user", "Another turn".into());
+    assert!(history.turn_memory().previous.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn desktop_vm_package_tool_resumes_without_retrying() -> Result<()> {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture.py");
     let (_http, port) = http_fixture(&script).await?;

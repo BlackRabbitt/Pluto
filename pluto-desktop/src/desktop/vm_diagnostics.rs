@@ -29,6 +29,7 @@ struct Snapshot {
     jsonl: String,
     entries: Vec<Value>,
     previous_available: bool,
+    memory: Option<pluto::api::MemoryDiagnostics>,
 }
 
 #[derive(Clone)]
@@ -39,12 +40,13 @@ pub(super) enum DiagnosticsSource {
 }
 
 async fn read(source: DiagnosticsSource, chat_id: String, previous: bool) -> Result<Snapshot> {
-    let (jsonl, previous_available) = match source {
+    let (jsonl, previous_available, memory) = match source {
         #[cfg(unix)]
         DiagnosticsSource::Vm(instance) => {
             let Response::Diagnostics {
                 jsonl,
                 previous_available,
+                memory,
                 ..
             } = super::vm_client::query_vm_api(
                 instance,
@@ -54,7 +56,7 @@ async fn read(source: DiagnosticsSource, chat_id: String, previous: bool) -> Res
             else {
                 bail!("The VM did not return diagnostics");
             };
-            (jsonl, previous_available)
+            (jsonl, previous_available, memory)
         }
         DiagnosticsSource::Local(current) => {
             let rotated = current.with_extension("previous.jsonl");
@@ -75,7 +77,7 @@ async fn read(source: DiagnosticsSource, chat_id: String, previous: bool) -> Res
                 })
                 .map(|line| format!("{line}\n"))
                 .collect();
-            (jsonl, previous_available)
+            (jsonl, previous_available, None)
         }
     };
     let entries = jsonl
@@ -86,6 +88,7 @@ async fn read(source: DiagnosticsSource, chat_id: String, previous: bool) -> Res
         jsonl,
         entries,
         previous_available,
+        memory,
     })
 }
 
@@ -156,6 +159,43 @@ impl VmDiagnostics {
             return;
         };
         ui.separator();
+        if let Some(memory) = &snapshot.memory {
+            use pluto::api::MemoryServerStatus;
+            let status = match memory.server {
+                MemoryServerStatus::Disabled => "Disabled",
+                MemoryServerStatus::Starting => "Setting up or starting",
+                MemoryServerStatus::Running => "Running",
+                MemoryServerStatus::Unavailable => "Unavailable",
+            };
+            ui.label(format!("Memory server · {status}"));
+            egui::CollapsingHeader::new("Current short-term memory")
+                .id_salt(("memory-snapshot", chat_id))
+                .show(ui, |ui| {
+                    if let Some(snapshot) = &memory.snapshot {
+                        if snapshot.through_seq > 0 {
+                            ui.label(format!(
+                                "This chat's bookmark · message {}",
+                                snapshot.through_seq
+                            ));
+                        } else {
+                            ui.weak("This chat has no bookmark yet.");
+                        }
+                        ui.add(egui::Label::new(&snapshot.text).wrap().selectable(true));
+                        if !snapshot.through_seq_by_chat.is_empty() {
+                            egui::CollapsingHeader::new("Bookmarks by chat")
+                                .id_salt(("memory-bookmarks", chat_id))
+                                .show(ui, |ui| {
+                                    for (id, seq) in &snapshot.through_seq_by_chat {
+                                        ui.label(format!("{id} · message {seq}"));
+                                    }
+                                });
+                        }
+                    } else {
+                        ui.weak("No short-term summary has been published.");
+                    }
+                });
+            ui.separator();
+        }
         ui.checkbox(
             &mut self.include_payloads,
             "Include captured payloads in exports",

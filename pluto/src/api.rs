@@ -132,6 +132,30 @@ pub enum Request {
     },
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryServerStatus {
+    Disabled,
+    Starting,
+    Running,
+    Unavailable,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct MemoryDiagnostics {
+    pub server: MemoryServerStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<MemorySnapshot>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct MemorySnapshot {
+    pub through_seq: usize,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub through_seq_by_chat: std::collections::BTreeMap<String, usize>,
+    pub text: String,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
@@ -139,6 +163,8 @@ pub enum Response {
         jsonl: String,
         previous_available: bool,
         capture_enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory: Option<MemoryDiagnostics>,
     },
     PackageInstall {
         id: u64,

@@ -18,6 +18,7 @@ cat > pluto.sudoers <<'RULES'
 Defaults:pluto-api !use_pty
 pluto-api ALL=(pluto-tool) NOPASSWD: NOSETENV: /usr/local/bin/pluto --vm-run-tool *
 pluto-api ALL=(pluto-tool) NOPASSWD: NOSETENV: /usr/local/bin/pluto --vm-run-terminal *
+pluto-api ALL=(root) NOPASSWD: NOSETENV: /usr/local/libexec/pluto-setup-memory install-runtime
 pluto-api ALL=(root) NOPASSWD: NOSETENV: /usr/bin/crontab -u pluto-api -l, /usr/bin/crontab -u pluto-api -
 RULES
 visudo -cf pluto.sudoers
@@ -46,6 +47,8 @@ for policy in /etc/sudoers.d/pluto /etc/sudoers.d/pluto-machine; do
         install -m 0440 pluto-migrated.sudoers "$policy"
     fi
 done
+install -d -m 0755 /usr/local/libexec
+install -m 0755 setup-memory.sh /usr/local/libexec/pluto-setup-memory
 install -m 0440 pluto.sudoers /etc/sudoers.d/pluto-tool
 install -m 0755 pluto /usr/local/bin/pluto
 install -m 0755 pluto.init /etc/init.d/pluto

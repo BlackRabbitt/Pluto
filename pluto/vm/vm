@@ -324,8 +324,8 @@ case "${1:-}" in
         staging=$(mktemp -d)
         trap 'rm -rf -- "$staging"' EXIT
         cp "$2" "$staging/pluto"
-        cp "$assets/setup-vm.sh" "$assets/pluto.init" "$staging/"
-        COPYFILE_DISABLE=1 tar -C "$staging" -cf "$staging/setup.tar" pluto setup-vm.sh pluto.init
+        cp "$assets/setup-vm.sh" "$assets/setup-memory.sh" "$assets/pluto.init" "$staging/"
+        COPYFILE_DISABLE=1 tar -C "$staging" -cf "$staging/setup.tar" pluto setup-vm.sh setup-memory.sh pluto.init
         # shellcheck disable=SC2016
         in_vm sudo -n -- sh -c '
             set -eu

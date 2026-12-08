@@ -68,7 +68,7 @@ if [ "$(uname -m)" = arm64 ]; then
     mkdir -p "$vm_resources/vm"
     cp ../pluto/Cargo.toml ../pluto/Cargo.lock "$vm_resources/"
     cp -R ../pluto/src "$vm_resources/"
-    cp ../pluto/vm/vm ../pluto/vm/lima.yaml ../pluto/vm/pluto.init ../pluto/vm/setup-vm.sh "$vm_resources/vm/"
+    cp ../pluto/vm/vm ../pluto/vm/lima.yaml ../pluto/vm/pluto.init ../pluto/vm/setup-vm.sh ../pluto/vm/setup-memory.sh "$vm_resources/vm/"
 fi
 
 for size in 16 32 128 256 512; do

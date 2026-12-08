@@ -320,6 +320,7 @@ impl Service {
                         jsonl,
                         previous_available,
                         capture_enabled,
+                        memory: Some(self.short_term.diagnostics(&chat_id).await),
                     },
                 )
                 .await;
@@ -590,8 +591,8 @@ impl Service {
             }
             Request::SaveVmSettings { previous, settings } => {
                 Config::save_vm_settings(&self.settings, &previous, &settings)?;
-                if settings.short_term_memory == Some(false) {
-                    self.short_term.clear();
+                if let Some(enabled) = settings.short_term_memory {
+                    self.short_term.set_enabled(enabled);
                 }
                 return write_message(output, &Response::VmSettings { settings }).await;
             }
@@ -697,8 +698,9 @@ impl Service {
         if short_term_enabled {
             let message_count = history.messages().len();
             let limit = config.models.profile(config.models.mode).context_limit;
-            if let Some((through_seq, context)) =
-                self.short_term.read(&path, message_count, limit, &trace)
+            if let Some(id) = chat_id.as_deref()
+                && let Some((through_seq, context)) =
+                    self.short_term.read(id, message_count, limit, &trace)
             {
                 start = through_seq;
                 memory.history_offset = through_seq;

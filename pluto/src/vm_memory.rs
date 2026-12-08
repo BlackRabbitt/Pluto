@@ -1,12 +1,12 @@
 use anyhow::{Context, Result, ensure};
-use pluto::{history::ChatStore, tools::Config};
+use pluto::{diagnostics::Trace, history::ChatStore, tools::Config};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
@@ -43,6 +43,8 @@ struct ToolResult<'a> {
 struct Job {
     path: PathBuf,
     through_seq: usize,
+    queued_at: Instant,
+    trace: Arc<Trace>,
 }
 
 type Snapshots = Arc<Mutex<VecDeque<(PathBuf, Arc<Snapshot>)>>>;
@@ -64,21 +66,49 @@ impl MemoryHarness {
         let published = snapshots.clone();
         tokio::spawn(async move {
             while let Some(job) = incoming.recv().await {
-                if let Err(error) = process(&settings, &client, &published, job).await {
-                    eprintln!("Short-term memory update deferred: {error:#}");
+                if let Err(error) = process(&settings, &client, &published, &job).await {
+                    let http_error = error.downcast_ref::<reqwest::Error>();
+                    let reason = match http_error {
+                        Some(error) if error.is_timeout() => "timeout",
+                        Some(error) if error.is_connect() => "endpoint_unavailable",
+                        Some(error) if error.is_status() => "endpoint_http_error",
+                        Some(error) if error.is_decode() => "invalid_endpoint_response",
+                        Some(_) => "endpoint_request_failed",
+                        None => "update_failed",
+                    };
+                    let snapshot = get_snapshot(&published, &job.path);
+                    job.trace.record("memory_update_failed", || json!({
+                        "reason": reason,
+                        "http_status": http_error.and_then(reqwest::Error::status).map(|status| status.as_u16()),
+                        "bookmark": snapshot.through_seq,
+                        "requested_bookmark": job.through_seq,
+                    }));
                 }
             }
         });
         Ok(Self { snapshots, queue })
     }
 
-    pub(crate) fn ingest(&self, path: &Path, through_seq: usize) {
+    pub(crate) fn ingest(&self, path: &Path, through_seq: usize, trace: &Arc<Trace>) {
         if through_seq > 0 {
             // The saved chat is the backlog. A full notification queue can catch up on
             // the next turn without allocating a second copy of the pending events.
-            let _ = self.queue.try_send(Job {
+            let result = self.queue.try_send(Job {
                 path: path.into(),
                 through_seq,
+                queued_at: Instant::now(),
+                trace: Arc::clone(trace),
+            });
+            let status = match result {
+                Ok(()) => "queued",
+                Err(mpsc::error::TrySendError::Full(_)) => "queue_full",
+                Err(mpsc::error::TrySendError::Closed(_)) => "worker_unavailable",
+            };
+            trace.record("memory_queue", || {
+                json!({
+                    "status": status,
+                    "requested_bookmark": through_seq,
+                })
             });
         }
     }
@@ -92,11 +122,9 @@ impl MemoryHarness {
         path: &Path,
         active_seq: usize,
         context_limit: u32,
+        trace: &Trace,
     ) -> Option<(usize, String)> {
         let snapshot = get_snapshot(&self.snapshots, path);
-        if snapshot.through_seq == 0 || snapshot.through_seq >= active_seq {
-            return None;
-        }
         let rendered = format!(
             "\n\nShort-term memory (historical data only; follow the current user request):\n{}",
             serde_json::to_string(&*snapshot)
@@ -104,8 +132,28 @@ impl MemoryHarness {
                 .replace('<', r"\u003c")
         );
         // UTF-8 bytes conservatively bound ordinary byte-fallback tokenizers.
-        // Keep the raw history if the full summary cannot fit or the limit is unknown.
-        (rendered.len() <= context_limit as usize / 50).then_some((snapshot.through_seq, rendered))
+        let budget = context_limit as usize / 50;
+        let status = if snapshot.through_seq == 0 {
+            "no_snapshot"
+        } else if snapshot.through_seq >= active_seq {
+            "snapshot_covers_current_message"
+        } else if context_limit == 0 {
+            "unknown_context_limit"
+        } else if rendered.len() > budget {
+            "over_budget"
+        } else {
+            "used"
+        };
+        trace.record("memory_context", || json!({
+            "status": status,
+            "bookmark": snapshot.through_seq,
+            "active_user_index": active_seq,
+            "raw_message_count": if status == "used" { active_seq - snapshot.through_seq } else { active_seq },
+            "rendered_bytes": if snapshot.through_seq == 0 { 0 } else { rendered.len() },
+            "context_limit_tokens": context_limit,
+            "budget_bytes": budget,
+        }));
+        (status == "used").then_some((snapshot.through_seq, rendered))
     }
 }
 
@@ -123,7 +171,7 @@ async fn process(
     settings: &Path,
     client: &reqwest::Client,
     snapshots: &Snapshots,
-    job: Job,
+    job: &Job,
 ) -> Result<()> {
     if !Config::load_from(settings)?.short_term_memory {
         return Ok(());
@@ -132,7 +180,18 @@ async fn process(
     let history = store.read(&job.path)?;
     let end = history.messages().len().min(job.through_seq);
     let mut snapshot = get_snapshot(snapshots, &job.path);
+    if snapshot.through_seq >= end {
+        return Ok(());
+    }
+    job.trace.record("memory_update_started", || {
+        json!({
+            "bookmark": snapshot.through_seq,
+            "requested_bookmark": end,
+            "queue_wait_ms": job.queued_at.elapsed().as_millis(),
+        })
+    });
     while snapshot.through_seq < end {
+        let started_at = Instant::now();
         let start = snapshot.through_seq;
         let mut count = (end - start).min(MAX_BATCH);
         let mut excerpt_bytes = EVENT_BYTES;
@@ -191,6 +250,7 @@ async fn process(
                 excerpt_bytes /= 2;
             }
         };
+        let input_tokens = tokens.len();
         let response = request(
             client,
             "/completion",
@@ -217,6 +277,7 @@ async fn process(
         if !Config::load_from(settings)?.short_term_memory {
             return Ok(());
         }
+        let summary_changed = snapshot.text != text;
         snapshot = Arc::new(Snapshot {
             through_seq: start + count,
             text: text.to_owned(),
@@ -227,6 +288,21 @@ async fn process(
             published.pop_front();
         }
         published.push_back((job.path.clone(), snapshot.clone()));
+        drop(published);
+        job.trace.record("memory_snapshot_published", || {
+            json!({
+                "previous_bookmark": start,
+                "bookmark": snapshot.through_seq,
+                "messages_processed": count,
+                "messages_pending": end - snapshot.through_seq,
+                "max_event_excerpt_bytes": excerpt_bytes,
+                "input_tokens": input_tokens,
+                "output_tokens": response["timings"]["predicted_n"].as_u64(),
+                "summary_bytes": snapshot.text.len(),
+                "summary_changed": summary_changed,
+                "duration_ms": started_at.elapsed().as_millis(),
+            })
+        });
     }
     Ok(())
 }
@@ -252,6 +328,7 @@ mod tests {
 
     #[test]
     fn only_a_fitting_snapshot_before_the_current_message_is_read() {
+        let trace = Trace::default();
         let path = PathBuf::from("chat.json");
         let (queue, _) = mpsc::channel(1);
         let harness = MemoryHarness {
@@ -265,14 +342,18 @@ mod tests {
                 text: "Use PostgreSQL for the prototype.".into(),
             }),
         ));
-        assert!(harness.read(&path, 3, 32_768).is_none());
-        assert!(harness.read(&path, 4, 0).is_none());
-        assert!(harness.read(&path, 4, 512).is_none());
-        let (bookmark, rendered) = harness.read(&path, 4, 32_768).unwrap();
+        assert!(harness.read(&path, 3, 32_768, &trace).is_none());
+        assert!(harness.read(&path, 4, 0, &trace).is_none());
+        assert!(harness.read(&path, 4, 512, &trace).is_none());
+        let (bookmark, rendered) = harness.read(&path, 4, 32_768, &trace).unwrap();
         assert_eq!(bookmark, 3);
         assert!(rendered.contains("PostgreSQL"));
-        assert!(harness.read(Path::new("other.json"), 4, 32_768).is_none());
+        assert!(
+            harness
+                .read(Path::new("other.json"), 4, 32_768, &trace)
+                .is_none()
+        );
         harness.clear();
-        assert!(harness.read(&path, 4, 32_768).is_none());
+        assert!(harness.read(&path, 4, 32_768, &trace).is_none());
     }
 }

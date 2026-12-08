@@ -328,7 +328,7 @@ One or more tool calls were skipped because their arguments were not a valid JSO
                 let repeated_user_indices = active_user.map(|active| {
                     messages[..active].iter().enumerate()
                         .filter(|(_, message)| message["role"] == "user" && message["content"] == messages[active]["content"])
-                        .map(|(index, _)| index)
+                        .map(|(index, _)| index + memory.history_offset)
                         .collect::<Vec<_>>()
                 });
                 let tool_results = messages.iter().filter_map(|message| message["tool_call_id"].as_str())
@@ -336,7 +336,7 @@ One or more tool calls were skipped because their arguments were not a valid JSO
                 json!({
                     "request": request_number, "messages": messages.len(), "tools_offered": definitions.len(),
                     "message_roles": messages.iter().map(|message| message["role"].as_str()).collect::<Vec<_>>(),
-                    "active_user_index": active_user, "repeated_user_indices": repeated_user_indices,
+                    "active_user_index": active_user.map(|index| index + memory.history_offset), "repeated_user_indices": repeated_user_indices,
                     "tool_result_ids": tool_results,
                 })
             });

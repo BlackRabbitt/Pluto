@@ -37,6 +37,7 @@ pub struct TurnMemory {
     pub previous: Vec<ToolRun>,
     pub current: Vec<ToolRun>,
     pub short_term_context: Option<String>,
+    pub history_offset: usize,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -97,6 +98,7 @@ impl ChatHistory {
             previous,
             current: Vec::new(),
             short_term_context: None,
+            history_offset: 0,
         }
     }
 

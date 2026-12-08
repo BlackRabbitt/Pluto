@@ -563,3 +563,10 @@ keeps the summary and bookmark in RAM. The original chat is the replay source.
 If the endpoint is unavailable or the summary cannot fit the main model's
 configured budget, Pluto can send the saved chat history. Disabling the feature
 stops new memory updates and clears the RAM snapshots.
+
+Open a VM chat's **Diagnostics** and choose **Memory diagnostics** in the event
+filter. Select **All messages** to follow bookmarks across turns. The events
+show whether a turn used its summary, queue and update timings, token counts,
+bookmark changes, and why an update was skipped or failed. These events
+contain metadata only. If model payload capture is enabled, the existing
+input payload can still contain the summary sent to the main model.

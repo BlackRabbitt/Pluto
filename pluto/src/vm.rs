@@ -685,18 +685,31 @@ impl Service {
         entries.retain(|existing| existing.path != path);
         entries.insert(0, entry);
         let chats = Some(chat_summaries(entries));
+        let capture = self.diagnostic_capture_disabled.lock().await;
+        let trace = Arc::new(
+            Trace::new(Some(self.log.clone()), chat_id.as_deref())
+                .with_payload_capture(chat_id.as_ref().is_some_and(|id| !capture.contains(id))),
+        );
+        drop(capture);
         let mut memory = history.turn_memory();
         let mut start = 0;
         let short_term_enabled = config.short_term_memory;
         if short_term_enabled {
             let message_count = history.messages().len();
             let limit = config.models.profile(config.models.mode).context_limit;
-            if let Some((through_seq, context)) = self.short_term.read(&path, message_count, limit)
+            if let Some((through_seq, context)) =
+                self.short_term.read(&path, message_count, limit, &trace)
             {
                 start = through_seq;
+                memory.history_offset = through_seq;
                 memory.short_term_context = Some(context);
             }
-            self.short_term.ingest(&path, message_count - 1);
+            self.short_term.ingest(&path, message_count - 1, &trace);
+        } else {
+            trace.record(
+                "memory_context",
+                || serde_json::json!({"status": "disabled", "active_user_index": history.messages().len()}),
+            );
         }
         let messages = history.messages()[start..].to_vec();
         write_message(
@@ -709,10 +722,6 @@ impl Service {
             },
         )
         .await?;
-        let capture = self.diagnostic_capture_disabled.lock().await;
-        let trace = Trace::new(Some(self.log.clone()), ChatStore::chat_id(&path))
-            .with_payload_capture(chat_id.as_ref().is_some_and(|id| !capture.contains(id)));
-        drop(capture);
         let answer = self
             .run_turn(
                 config,
@@ -737,14 +746,16 @@ impl Service {
             Err(error) => {
                 store.save(Some(&path), &history)?;
                 if short_term_enabled {
-                    self.short_term.ingest(&path, history.messages().len());
+                    self.short_term
+                        .ingest(&path, history.messages().len(), &trace);
                 }
                 return Err(error);
             }
         }
         store.save(Some(&path), &history)?;
         if short_term_enabled {
-            self.short_term.ingest(&path, history.messages().len());
+            self.short_term
+                .ingest(&path, history.messages().len(), &trace);
         }
         write_message(
             output,

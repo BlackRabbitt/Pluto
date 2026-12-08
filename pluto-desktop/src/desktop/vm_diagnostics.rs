@@ -11,6 +11,8 @@ use pluto::history::ChatHistory;
 use serde_json::Value;
 use tokio::runtime::Runtime;
 
+const MEMORY_EVENTS: &str = "memory_*";
+
 #[derive(Default)]
 pub(super) struct VmDiagnostics {
     current: Lookup<Snapshot>,
@@ -207,19 +209,24 @@ impl VmDiagnostics {
             ui.checkbox(&mut self.all_messages, "All messages");
             ui.checkbox(&mut self.expanded, "Expand event details");
             egui::ComboBox::from_id_salt(("diagnostics-event", chat_id))
-                .selected_text(
-                    self.event_filter
-                        .as_deref()
-                        .unwrap_or("All events")
-                        .replace('_', " "),
-                )
+                .selected_text(match self.event_filter.as_deref() {
+                    None => "All events".into(),
+                    Some(MEMORY_EVENTS) => "Memory diagnostics".into(),
+                    Some(event) => event.replace('_', " "),
+                })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.event_filter, None, "All events");
+                    ui.selectable_value(
+                        &mut self.event_filter,
+                        Some(MEMORY_EVENTS.into()),
+                        "Memory diagnostics",
+                    );
                     let events: std::collections::BTreeSet<_> = snapshot
                         .entries
                         .iter()
                         .filter_map(|entry| entry["event"].as_str())
                         .chain(self.event_filter.as_deref())
+                        .filter(|event| *event != MEMORY_EVENTS)
                         .map(str::to_owned)
                         .collect();
                     for event in events {
@@ -277,7 +284,14 @@ impl VmDiagnostics {
                     || self
                         .event_filter
                         .as_deref()
-                        .is_some_and(|event| entry["event"].as_str() != Some(event))
+                        .is_some_and(|event| {
+                            let actual = entry["event"].as_str().unwrap_or_default();
+                            if event == MEMORY_EVENTS {
+                                !actual.starts_with("memory_")
+                            } else {
+                                actual != event
+                            }
+                        })
                 {
                     continue;
                 }

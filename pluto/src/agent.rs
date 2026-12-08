@@ -247,6 +247,7 @@ pub async fn chat_with_memory(
             recalled.join(",")
         )
     };
+    let short_term_context = memory.short_term_context.as_deref().unwrap_or_default();
     let system_timezone = local_timezone();
     let mut messages = vec![json!({"role": "system", "content": ""})];
     messages.extend(
@@ -320,7 +321,7 @@ One or more tool calls were skipped because their arguments were not a valid JSO
                 ""
             };
             messages[0]["content"] = json!(format!(
-                "{system_prompt}{repair_instructions}{historical_context}\n\nCurrent local date and time: {timestamp}\nLocal time zone: {zone}"
+                "{system_prompt}{repair_instructions}{historical_context}{short_term_context}\n\nCurrent local date and time: {timestamp}\nLocal time zone: {zone}"
             ));
             trace.record("model_request", || {
                 let active_user = messages.iter().rposition(|message| message["role"] == "user");

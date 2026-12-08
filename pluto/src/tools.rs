@@ -28,6 +28,7 @@ pub struct Config {
     pub workspace: PathBuf,
     pub auto_approve_tools: bool,
     pub auto_approve_packages: bool,
+    pub short_term_memory: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub terminal_approvals: Vec<TerminalApproval>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -117,6 +118,8 @@ pub struct VmSettings {
     pub auto_approve_tools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_approve_packages: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_term_memory: Option<bool>,
 }
 
 impl From<Config> for VmSettings {
@@ -128,6 +131,7 @@ impl From<Config> for VmSettings {
             mcp: config.mcp,
             auto_approve_tools: config.auto_approve_tools,
             auto_approve_packages: Some(config.auto_approve_packages),
+            short_term_memory: Some(config.short_term_memory),
         }
     }
 }
@@ -247,6 +251,7 @@ impl Default for Config {
             workspace: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             auto_approve_tools: false,
             auto_approve_packages: false,
+            short_term_memory: false,
             terminal_approvals: Vec::new(),
             mcp_approvals: Vec::new(),
             skills: BTreeMap::new(),
@@ -429,6 +434,9 @@ impl Config {
         if previous.auto_approve_packages.is_none() && settings.auto_approve_packages.is_none() {
             current.auto_approve_packages = None;
         }
+        if previous.short_term_memory.is_none() && settings.short_term_memory.is_none() {
+            current.short_term_memory = None;
+        }
         ensure!(
             current == *previous,
             "VM settings changed. Reload them before saving."
@@ -499,6 +507,11 @@ impl Config {
             && settings.auto_approve_packages != previous.auto_approve_packages
         {
             table.insert("auto_approve_packages".into(), enabled.into());
+        }
+        if let Some(enabled) = settings.short_term_memory
+            && settings.short_term_memory != previous.short_term_memory
+        {
+            table.insert("short_term_memory".into(), enabled.into());
         }
         Self::write_settings(path, &toml::to_string_pretty(&table)?)
     }

@@ -535,3 +535,31 @@ pluto/vm/vm stop
 ```
 
 The fixture checks folder transfers, model settings, skill and MCP selection, tool accounts, context usage, approval decisions, cron submissions, and terminal child cancellation. A cold restart verifies the saved report, recent and archived chats, saved approvals, and stored background job results. Run the [Desktop tests](../../DEVELOPMENT.md#verify-a-change) for the shared controls.
+
+## Short-term memory
+
+VM chat short-term memory is off by default. To try it, provision a dedicated CPU
+model endpoint **inside the guest**, then enable **Short-term memory** in the
+VM's **Settings → Model** and save. Set the main model's context limit in the
+same settings so Pluto can budget summary injection. The summarizer uses a
+separate endpoint from the main chat model.
+
+In a guest shell, install the runtime once and download the pinned checkpoint:
+
+```sh
+sudo apk add llama-server llama.cpp-cpu
+mkdir -p ~/pluto-memory
+cd ~/pluto-memory
+curl -fL -o LFM2.5-350M-QAD-Q4_0.gguf \
+  https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/resolve/657e078/LFM2.5-350M-QAD-Q4_0.gguf
+printf '%s\n' '3d10b6ab8fc91a919534b9558e266255aca0bbc7f6d015963599aa9e74e05b1d  LFM2.5-350M-QAD-Q4_0.gguf' | sha256sum -c
+llama-server -m LFM2.5-350M-QAD-Q4_0.gguf --host 127.0.0.1 --port 18092 \
+  -ngl 0 -t 1 -tb 1 -c 4096 -np 1 --no-warmup --no-context-shift
+```
+
+Leave this dedicated guest endpoint running while using the feature. Pluto
+summarizes saved chat messages and recorded tool results asynchronously and
+keeps the summary and bookmark in RAM. The original chat is the replay source.
+If the endpoint is unavailable or the summary cannot fit the main model's
+configured budget, Pluto can send the saved chat history. Disabling the feature
+stops new memory updates and clears the RAM snapshots.

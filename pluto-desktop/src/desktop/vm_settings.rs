@@ -91,7 +91,13 @@ impl VmSettingsForm {
         }
         self.page.tabs(ui);
         match self.page {
-            SettingsPage::Model => self.model_ui(ui, runtime, instance),
+            SettingsPage::Model => {
+                self.model_ui(ui, runtime, instance);
+                if let Some(enabled) = &mut self.draft.short_term_memory {
+                    ui.checkbox(enabled, "Short-term memory")
+                        .on_hover_text("Summarize saved VM chat events in the background using the local memory model.");
+                }
+            }
             SettingsPage::Skills => {
                 if let Some(skill) = self.skills_ui(ui) {
                     return Some(skill);

@@ -36,6 +36,7 @@ pub enum ToolRunStatus {
 pub struct TurnMemory {
     pub previous: Vec<ToolRun>,
     pub current: Vec<ToolRun>,
+    pub short_term_context: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -95,7 +96,14 @@ impl ChatHistory {
         TurnMemory {
             previous,
             current: Vec::new(),
+            short_term_context: None,
         }
+    }
+
+    pub fn tool_runs_at(&self, message_index: usize) -> &[ToolRun] {
+        self.tool_runs
+            .get(&message_index)
+            .map_or(&[], Vec::as_slice)
     }
 
     pub fn messages(&self) -> &[(String, String)] {

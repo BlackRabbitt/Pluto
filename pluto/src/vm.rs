@@ -1,4 +1,5 @@
 use crate::vm_jobs::{Job, Jobs};
+use crate::vm_memory::MemoryHarness;
 use crate::vm_schedules::Schedules;
 use anyhow::{Context, Result, bail, ensure};
 use pluto::{
@@ -164,6 +165,7 @@ async fn serve_api(state: PathBuf, socket: PathBuf) -> Result<()> {
     })?;
     let log = diagnostics::start(state.join("diagnostics.jsonl"))?;
     let service = Arc::new(Service {
+        short_term: MemoryHarness::start(state.join("tools.toml"))?,
         settings: state.join("tools.toml"),
         jobs: Jobs::open(state.join("autopilot"))?,
         schedules: Schedules::default(),
@@ -190,6 +192,7 @@ async fn serve_api(state: PathBuf, socket: PathBuf) -> Result<()> {
 }
 
 struct Service {
+    short_term: MemoryHarness,
     settings: PathBuf,
     jobs: Jobs,
     schedules: Schedules,
@@ -587,6 +590,9 @@ impl Service {
             }
             Request::SaveVmSettings { previous, settings } => {
                 Config::save_vm_settings(&self.settings, &previous, &settings)?;
+                if settings.short_term_memory == Some(false) {
+                    self.short_term.clear();
+                }
                 return write_message(output, &Response::VmSettings { settings }).await;
             }
             Request::ListModels { mode, profile } => {
@@ -679,8 +685,20 @@ impl Service {
         entries.retain(|existing| existing.path != path);
         entries.insert(0, entry);
         let chats = Some(chat_summaries(entries));
-        let messages = history.messages().to_vec();
         let mut memory = history.turn_memory();
+        let mut start = 0;
+        let short_term_enabled = config.short_term_memory;
+        if short_term_enabled {
+            let message_count = history.messages().len();
+            let limit = config.models.profile(config.models.mode).context_limit;
+            if let Some((through_seq, context)) = self.short_term.read(&path, message_count, limit)
+            {
+                start = through_seq;
+                memory.short_term_context = Some(context);
+            }
+            self.short_term.ingest(&path, message_count - 1);
+        }
+        let messages = history.messages()[start..].to_vec();
         write_message(
             output,
             &Response::History {
@@ -718,10 +736,16 @@ impl Service {
             Ok(answer) => history.push("assistant", answer),
             Err(error) => {
                 store.save(Some(&path), &history)?;
+                if short_term_enabled {
+                    self.short_term.ingest(&path, history.messages().len());
+                }
                 return Err(error);
             }
         }
         store.save(Some(&path), &history)?;
+        if short_term_enabled {
+            self.short_term.ingest(&path, history.messages().len());
+        }
         write_message(
             output,
             &Response::History {

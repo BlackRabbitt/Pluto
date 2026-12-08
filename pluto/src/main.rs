@@ -2,6 +2,8 @@
 mod vm;
 #[cfg(unix)]
 mod vm_jobs;
+#[cfg(unix)]
+mod vm_memory;
 #[cfg(target_os = "linux")]
 mod vm_process;
 #[cfg(unix)]

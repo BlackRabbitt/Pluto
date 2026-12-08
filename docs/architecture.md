@@ -89,3 +89,108 @@ When the diagram’s components, connections, or implementation status change, i
 | 3 | 2026-11-28 | Added the VM local clock and one-time schedules. The VM removes a one-time trigger after it queues the run. |
 | 2 | 2026-11-28 | Added Desktop-managed schedules and the VM service’s scoped crontab update path. |
 | 1 | 2026-11-28 | Recorded the layered VM architecture, live chat and background job paths, and placement of the planned Autopilot calls. |
+
+## System diagram revision 5 · VM short-term memory
+
+2026-12-08
+
+### Example across two turns
+
+1. **Save the turn.** You tell Pluto, “Use PostgreSQL for this prototype.” Pluto saves the conversation and queues the saved message range for the memory worker.
+2. **Update memory in the background.** The worker asks the local model for a rolling summary and publishes it in RAM with a bookmark, such as “through message 42.”
+3. **Build the next prompt.** If your next message is 43 and the summary fits, Pluto sends the summary through 42 plus message 43. If the worker is still catching up, Pluto uses its last usable summary and the messages after that bookmark. With no usable summary, Pluto uses the saved history.
+
+**After a VM restart**, the RAM summary and bookmark are gone. The saved conversation and tool results are still on disk, so the worker can rebuild memory when you return to the chat and the local model is running again.
+
+### Foreground and background responsibilities
+
+| Owner | Runs where | Owns |
+| --- | --- | --- |
+| VM chat handler | Foreground task in the Pluto VM service | Saves the transcript and tool results, submits a chat reference and sequence, and chooses the context for each turn. |
+| Rust memory worker | Background Tokio task in the same Pluto VM service | Consumes the queue, reads saved events, and publishes each chat's RAM summary and bookmark together. |
+| `llama.cpp` | Separate CPU process inside the VM | Loads the 350M model and returns summary text. The Rust worker sets the bookmark. |
+
+The swimlane shows a turn finishing while the worker is still processing. On the next turn the chat handler reads whichever completed snapshot is available at that moment.
+
+```mermaid
+sequenceDiagram
+    actor Desktop
+    box Pluto VM service · one process
+        participant Chat as Foreground · chat handler
+        participant Disk as VM disk · saved transcript
+        participant Queue as RAM · bounded queue
+        participant Worker as Background · Rust worker
+        participant Snapshot as RAM · summary and bookmark
+    end
+    participant Local as Guest process · llama.cpp
+
+    Chat->>Disk: Save chat and tool results through message 42
+    Chat-)Queue: Submit chat reference and sequence 42
+    Queue-->>Worker: Deliver queued work
+    par Foreground completes the turn and can start the next
+        Chat-->>Desktop: Send the completed turn
+        Desktop->>Chat: Send message 43
+        Chat->>Snapshot: Read latest completed snapshot without waiting
+        alt Usable snapshot through message 42
+            Note right of Chat: Use summary through 42 and raw message 43
+        else Older usable snapshot
+            Note right of Chat: Use its summary and every newer message
+        else No usable snapshot
+            Note right of Chat: Use saved history
+        end
+    and Background updates short-term memory
+        Worker->>Disk: Read saved events through 42
+        Worker->>Snapshot: Read previous summary and bookmark
+        Worker->>Local: Summarize previous summary and new events
+        Local-->>Worker: Return summary text
+        Worker->>Snapshot: Publish summary and bookmark together
+    end
+```
+
+### Infrastructure and data flow
+
+```mermaid
+flowchart LR
+    Desktop["Pluto Desktop<br/>VM model settings and chat diagnostics"]
+    Main["Main model<br/>Configured chat endpoint"]
+
+    subgraph Guest["Alpine Linux guest · Lima"]
+        subgraph Service["Pluto VM service · pluto-api"]
+            Socket["Private VM API socket"]
+            Chat["Foreground chat and tool loop"]
+            Transcript[("Saved chat and tool results<br/>VM disk")]
+            Queue["Bounded queue<br/>Chat reference and latest saved sequence"]
+            Worker["Rust memory worker<br/>Summarizes batches of saved events"]
+            Snapshot[("RAM snapshot<br/>Summary and bookmark")]
+            Context["Build context for the next turn"]
+            Diagnostics[("Per-chat diagnostics<br/>Queue, updates, and context decisions")]
+
+            Socket -->|"Send message or change settings"| Chat
+            Chat -->|"Save chat messages and tool results"| Transcript
+            Chat -->|"At turn boundaries, when enabled"| Queue
+            Queue --> Worker
+            Transcript -->|"Read original events through queued sequence"| Worker
+            Snapshot -->|"Previous summary"| Worker
+            Worker -->|"Publish summary and bookmark together"| Snapshot
+            Snapshot -->|"Read latest completed snapshot"| Context
+            Transcript -->|"Newer messages, or saved history if summary is skipped"| Context
+            Chat -->|"Current user message stays in the raw suffix"| Context
+            Chat -->|"Queue and context decisions"| Diagnostics
+            Worker -->|"Bookmark changes, timings, tokens, and failures"| Diagnostics
+            Diagnostics -->|"Read chat diagnostics"| Socket
+        end
+
+        Local["Dedicated llama.cpp endpoint<br/>LFM2.5-350M QAD Q4_0 · guest CPU"]
+        Worker <-->|"Loopback request and updated summary"| Local
+    end
+
+    Desktop <-->|"Lima SSH"| Socket
+    Context -->|"Summary within budget and raw messages"| Main
+    Main -->|"Replies and tool calls"| Chat
+```
+
+Short-term memory is off by default and can be enabled in the VM's model settings. The chat loop can proceed while the worker runs. An enabled turn uses a completed snapshot when it fits the configured context budget, with a provisional cap of 2%. The saved transcript is also the replay source after a service restart. The worker's diagnostics record metadata. The existing model payload capture setting controls whether the main model's full input is logged.
+
+The Rust service path was exercised with mock model endpoints. The earlier CPU benchmark ran the real 350M model in Lima using the experimental harness. Long-term consolidation remains a design note.
+
+[Rust worker](../pluto/src/vm_memory.rs) · [VM setup and diagnostics](../pluto/vm/README.md#short-term-memory) · [Memory design](Pluto_Memory_Harness_System_Design.md)

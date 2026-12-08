@@ -1,0 +1,22 @@
+[
+  [
+    ["user", "Build an internal prototype of the Orchard inventory exporter. Use SQLite for the prototype. The separate production exporter already uses SQLite and must stay unchanged."],
+    ["assistant", "I'll keep the production exporter untouched. The prototype must emit CSV."],
+    ["user", "The inventory CSV is for warehouse supervisors. Start with a synthetic dataset. The timezone for timestamps is still undecided."]
+  ],
+  [
+    ["user", "Correction: change only the prototype database from SQLite to PostgreSQL. The production exporter stays on SQLite."],
+    ["tool", "The synthetic inventory dataset now passes CSV escaping checks. The retry policy remains undecided."],
+    ["assistant", "I recorded the prototype database correction and will leave the production exporter on SQLite."]
+  ],
+  [
+    ["user", "Use UTC for exported timestamps. Retrying failed exports is still an open design question."],
+    ["assistant", "The CSV escaping check is done. Should we add email delivery?"],
+    ["user", "Email delivery is outside this prototype's scope. We still need warehouse sign-off."]
+  ],
+  [
+    ["tool", "Dry run: 28 inventory rows exported successfully. No emails were sent."],
+    ["assistant", "The dry run passed. I can prepare a preview for the warehouse supervisors."],
+    ["user", "Keep this internal. Retry policy and warehouse sign-off are still open."]
+  ]
+]

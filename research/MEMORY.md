@@ -1,24 +1,26 @@
 # Conversation memory and tool discovery in Pluto
 
-Working research notes · Started December 7, 2026
+Working research notes · Updated December 8, 2026
 
-[Tool discovery research and pilot](TOOL_DISCOVERY.md) · [Development guide](../DEVELOPMENT.md#code-map)
+[Memory harness architecture](../docs/architecture.md#memory-harness) · [Tool discovery research and pilot](TOOL_DISCOVERY.md) · [Development guide](../DEVELOPMENT.md#code-map)
 
 ## Research question
 
 Can Pluto use compact records of past work to resolve follow-ups, choose tools and skills sooner, and avoid redoing work inside a single request? The two decisions to measure are whether Pluto recalls the right earlier episode and whether the model acts correctly on the current request.
 
-Pluto's strongest observation so far is that an explicit previous-turn record accompanied a successful repeat-sleep test. The prompt also said “once” and separated it from the historical request. This establishes that the combined prompt worked in one run. We still need to isolate the effect of the memory record.
+The early repeat-sleep experiment combined a previous-turn record with explicit “once” wording and succeeded in one run. The later STM tests exercised a different question: can a shared rolling summary carry a corrected instruction into a later turn? The live checks confirmed prompt injection and independent progress across chats. They also showed that the builder can publish a stale fact after successfully processing a correction.
 
 ## What Pluto implements today
 
 | Layer | Current behavior |
 | --- | --- |
 | Live turn | Pluto starts with system instructions and chat history. Each model tool request and its result stay in the model's message list for the running turn. Results are linked by call ID and individually bounded. A final text reply ends the turn. [Agent loop](../pluto/src/agent.rs) |
-| Saved chat | The chat stores a title, message text, and timestamps. The next turn sees earlier user and assistant text, plus up to 4 KiB of compact tool records from the immediately preceding user turn. Records carry call IDs, arguments, execution status, results, and purpose when supplied. [Chat history](../pluto/src/history.rs) |
+| Saved chat | The chat stores a title, message text, and timestamps. The next turn can see earlier user and assistant text or the raw suffix after its STM bookmark, plus up to 4 KiB of compact tool records from the immediately preceding user turn. Records carry call IDs, arguments, execution status, results, and purpose when supplied. [Chat history](../pluto/src/history.rs) |
+| Shared VM STM | An optional Rust worker reads saved events and asks guest-local LFM2.5-350M to propose a summary. Rust publishes one RAM summary per VM with an inclusive bookmark for each chat. A new chat can use the shared summary with bookmark zero. [Memory worker](../pluto/src/vm_memory.rs) |
+| Prompt injection | The foreground reads the published snapshot. It uses up to 1,000 tokens of rendered STM, measured by the STM tokenizer, and the active chat's raw suffix. The main model receives read-only historical context. The background worker owns publication. [Architecture](../docs/architecture.md#memory-harness) |
 | Tool and skill discovery | `find_tools` searches the current MCP catalog by exact name and BM25. The selected schema becomes available on the following model request. `find_skills` searches registered skills, and `load_skill` supplies the instructions. Selection in the picker can preload a skill or expose a tool. [Discovery research](TOOL_DISCOVERY.md#what-pluto-does-today) |
 | Model transport | llama.cpp, Ollama, and OpenAI-compatible integrations share the Chat Completions request builder. Pluto controls which messages and tool schemas go into the request. The live function-call exchange uses the provider's assistant call and linked tool result. [Request builder](../pluto/src/providers/mod.rs) |
-| Observability | The agent records message roles, active and repeated user-message positions, tool result references, model decisions, normalized duplicate matches, and terminal exit information. A background writer appends JSONL and rotates at 10 MB. VM Desktop Diagnostics links events to chat messages, reads the current log, offers export when a previous log exists, and supports opt-in request and response payload capture. [Agent events](../pluto/src/agent.rs) · [Writer](../pluto/src/diagnostics.rs) · [Desktop view](../pluto-desktop/src/desktop/vm_diagnostics.rs) |
+| Observability | The agent records message roles, active and repeated user-message positions, tool result references, model decisions, normalized duplicate matches, and terminal exit information. A background writer appends JSONL and rotates at 10 MB. VM Desktop Diagnostics links events to chat messages, reads the current log, offers export when a previous log exists, and supports toggling request and response payload capture. Its memory view shows runtime status, published bookmarks, and whether a turn used STM. [Agent events](../pluto/src/agent.rs) · [Writer](../pluto/src/diagnostics.rs) · [Desktop view](../pluto-desktop/src/desktop/vm_diagnostics.rs) |
 
 The duplicate signal is diagnostic. A matching argument history says a call was repeated. Whether repetition was warranted depends on what the current execution still needs.
 
@@ -53,6 +55,17 @@ Current request: run terminal sleep for 2 sec, once.
 ```
 
 This is evidence that the combined context can work. It changes the structure, sentence wording, and explicit count, and removes the exact duplicate user-message text. Model variation is another possible explanation. The experiment leaves the relative contribution of each change open.
+
+### Shared STM evaluation
+
+| Check | Observation | Interpretation |
+| --- | --- | --- |
+| CPU replay in Lima | The 350M model completed four rolling updates on two vCPUs and 512 MiB configured RAM. Median update was 1.323 s and peak guest memory used was 377 MiB. It kept the scoped database correction, then repeated its summary and missed later decisions. | This was one paced synthetic conversation. It measured guest resources and update time. Production foreground latency and backlog under sustained load remain open. |
+| Rust cross-chat smoke test | With the real summarizer and a fixture main-model endpoint, a new chat received a PostgreSQL decision from another chat before publishing its own update. Later publications advanced only the originating bookmark. | Shared context delivery and per-source progress worked in the fixture. The test inspected the prompt rather than grading a main model's answer. |
+| Correction replay and live follow-up | A replay preserved a 10-second standing instruction when the assistant restated the full rule. In a separate live chat, the assistant reported a completed 10-second action and the builder retained the earlier 10-minute value through the correction's bookmark. | The harder fixture requires preserving both the trigger and the corrected value even when an assistant reply only describes an action. A bookmark shows processing progress. Evaluate content retention independently. |
+| Live fixed-budget check | With the main context limit unset, the captured prompts included STM sections measured at 57 and 33 local tokens. After the correction, the builder published a stale summary measured at 32 tokens. | The fixed allowance enabled injection. This failure occurred well within the budget. |
+
+[CPU replay results](../experiments/pluto-memory/README.md#results) · [Runtime diagnostics](../pluto/vm/README.md#memory-diagnostics)
 
 ## Tool-run memory and proposed extensions
 
@@ -89,7 +102,7 @@ This illustrative record uses the first sleep's measured duration. It includes p
 | User message arrives | Search by exact identifiers and semantic similarity. Give a small routing model the message, nearby chat context, and top candidates when the match is ambiguous. Attach zero, one, or several topics. Retrieve related episodes independently, including completed episodes with reusable procedures. |
 | First main model request | Include the active user message, relevant historical facts and constraints, and a few past actions whose applicability is clear. Resolve remembered tool and skill identities against today's catalogs. Include only live tool schemas selected within the request budget. |
 | After a tool batch | Send the current execution's calls and results in the provider's format. Keep historical state labeled as historical. A new success, observed state, or blocker belongs to this execution. |
-| After the reply | A background memory model can propose a small update with evidence references. Persist it per chat and per topic. If a follow-up arrives before the update finishes, use the just-completed turn as temporary context. |
+| After the reply | The existing worker rolls saved events into shared STM. A future consolidation pass could use the original transcript to verify durable facts and retain evidence references. Durable storage and retention policy remain research questions. |
 
 Start with exact names and identifiers plus similarity search. The same sleep episode can belong to both terminal commands and repeated-request experiments. Try offline clustering when enough episodes accumulate to evaluate suggested links, duplicates, and overlap. Compare its incremental value against the simpler retrieval baseline.
 
@@ -102,7 +115,8 @@ Tool discovery asks which callable schema fits the action now. Memory supplies w
 1. **Separate memory from wording.** Repeat the two-turn sleep test in fresh chats. Hold the model, settings, tool protocol, and result format constant. Vary only the second message across plain repeat, explicit current-request label, “once” alone, and a historical execution record with the same current-request wording. Randomize condition order across runs. Record exact prompts, actual execution counts, and the proportion of turns that finish after one sleep.
 2. **Measure retrieval and tool selection.** Use a standalone mock catalog with overlapping tool descriptions, known topic links, and expected tool arguments. A fixture can expose synthetic job lookup and status tools with deterministic IDs and state transitions. Compare current BM25 with episode retrieval and BM25 plus a historical tool signal. Measure task success, wrong-topic retrieval, stale arguments, discovery requests, initial schema tokens, and latency to the first model response.
 3. **Check intentional repetition.** Include “sleep twice,” status polling that changes state, and a failed command eligible for retry. If prompting remains unreliable for one-shot tasks, evaluate a scoped guard against repeated completed actions and measure incorrect skips.
-4. **Record each new result.** Add the build, model, chat and trace IDs, inputs, outcome, and interpretation to the experiment table. Keep private payloads in the diagnostics system and include only the excerpts needed to reproduce a finding here.
+4. **Score STM corrections after each update.** Include a one-off command, a future rule, an abbreviated correction, and a later use from another chat. Vary whether the assistant restates the rule. Record trigger retention, corrected value and units, stale facts, bookmark progress, and what the main prompt received. Compare against a saved-history baseline before testing fine-tuning.
+5. **Record each new result.** Add the build, model, chat and trace IDs, inputs, outcome, and interpretation to the experiment table. Keep private payloads in the diagnostics system and include only the excerpts needed to reproduce a finding here.
 
 ## Related research
 

@@ -359,3 +359,41 @@ pub async fn write_message(
     writer.write_all(&frame).await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::{ToolRun, ToolRunStatus};
+
+    #[tokio::test]
+    async fn history_response_preserves_tool_runs() -> Result<()> {
+        let mut history = ChatHistory::default();
+        history.push("user", "Check the VM".into());
+        let run = ToolRun {
+            call_id: "call_1".into(),
+            tool: "terminal".into(),
+            action: "pwd".into(),
+            purpose: None,
+            args: serde_json::json!({}),
+            status: ToolRunStatus::Succeeded,
+            result: serde_json::json!("/workspace"),
+        };
+        history.remember_tool_runs(vec![run.clone()]);
+        let response = Response::History {
+            history,
+            chat_id: Some("example".into()),
+            chats: None,
+            archived: None,
+        };
+        let mut frame = Vec::new();
+        write_message(&mut frame, &response).await?;
+        let Some(Response::History { mut history, .. }) =
+            read_message::<Response>(&mut frame.as_slice()).await?
+        else {
+            panic!("expected a history response");
+        };
+        history.push("user", "Continue".into());
+        assert_eq!(history.turn_memory().previous, vec![run]);
+        Ok(())
+    }
+}

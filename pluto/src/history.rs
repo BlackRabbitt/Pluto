@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
@@ -42,8 +43,26 @@ pub struct ChatHistory {
     messages: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     timestamps: Vec<Option<DateTime<Utc>>>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    tool_runs: std::collections::BTreeMap<usize, Vec<ToolRun>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tool_runs",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    tool_runs: BTreeMap<usize, Vec<ToolRun>>,
+}
+
+fn deserialize_tool_runs<'de, D>(deserializer: D) -> Result<BTreeMap<usize, Vec<ToolRun>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Tagged API responses buffer JSON object keys as strings.
+    BTreeMap::<String, Vec<ToolRun>>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(index, runs)| {
+            let index = index.parse().map_err(serde::de::Error::custom)?;
+            Ok((index, runs))
+        })
+        .collect()
 }
 
 impl ChatHistory {

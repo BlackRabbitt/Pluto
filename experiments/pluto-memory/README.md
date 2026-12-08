@@ -1,6 +1,6 @@
 # Experimental Pluto memory harness
 
-This standalone Python 3.10+ experiment implements the short-term summarization loop in [the memory design at 345ac22](../../docs/Pluto_Memory_Harness_System_Design.md). It has no production chat integration. Each instance owns one in-memory chat. The typed `ingest(*EventInput) -> int` returns the raw head and `read() -> MemoryView` returns a consistent snapshot and pending events. The background thread publishes the summary and its sequence watermark together. Inference failures preserve both the prior snapshot and the pending input for an explicit retry. The prototype uses an approximate byte limit with backpressure. Persistence, disk spill, long-term consolidation and foreground prompt assembly are outside this experiment.
+This standalone Python 3.10+ experiment implements the short-term summarization loop from the original design at commit `345ac22`. See the [current Rust architecture](../../docs/architecture.md#memory-harness). It has no production chat integration. Each instance owns one in-memory chat. The typed `ingest(*EventInput) -> int` returns the raw head and `read() -> MemoryView` returns a consistent snapshot and pending events. The background thread publishes the summary and its sequence watermark together. Inference failures preserve both the prior snapshot and the pending input for an explicit retry. The prototype uses an approximate byte limit with backpressure. Persistence, disk spill, long-term consolidation and foreground prompt assembly are outside this experiment.
 
 ## CPU replay
 

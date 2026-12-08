@@ -1,196 +1,185 @@
-# Pluto VM architecture
+# Pluto architecture
 
-This diagram shows the implemented Pluto VM architecture, including live chat, background jobs, schedules, the VM clock, and how the model discovers skills and MCP tools. **Diagram revision 4** covers the model-facing tool paths.
+[Sandbox](#sandbox) · [Memory harness](#memory-harness) · [Complete system](#system-diagram)
+
+Pluto Desktop supports standalone execution on the Mac and isolated execution in a Linux VM. The diagrams below show the current VM design, including the optional shared short-term memory harness.
+
+## Sandbox
+
+```mermaid
+flowchart TB
+    subgraph Host["Host · macOS on Apple Silicon"]
+        Desktop["Pluto Desktop · user account"]
+        Lima["Lima VZ · VM lifecycle and SSH"]
+        Desktop --> Lima
+    end
+
+    subgraph Guest["Guest · Alpine Linux ARM64"]
+        Root["root · OpenRC and BusyBox cron"]
+        Api["pluto-api · private Unix socket and Pluto service"]
+        State[("Private state · /var/lib/pluto")]
+        Tool["pluto-tool · terminal and local stdio MCP"]
+        Work[("Tool workspace · /var/lib/pluto-workspace")]
+        Root -->|"Starts service and submits scheduled goals"| Api
+        Api --> State
+        Api -->|"Scoped sudo for tool execution"| Tool
+        Tool --> Work
+    end
+
+    Lima <-->|"SSH carries newline-delimited API JSON"| Api
+    Api <-->|"Configured connections"| Remote["Main model and remote HTTP MCP"]
+```
+
+| Layer or profile | Execution and access |
+| --- | --- |
+| **Standalone mode** | The Pluto library runs inside Desktop. Terminal commands and local MCP servers use the Mac user's permissions. |
+| **VM mode** | Desktop uses Lima SSH to reach the guest's private Unix socket. The service runs the chat and tool loop inside the guest. |
+| **`root`** | OpenRC supervises the Pluto service and BusyBox cron. The installer provisions accounts and grants scoped operations for crontab changes, tools, and the optional STM runtime package install. |
+| **`pluto-api`** | Owns service state and the API socket. Runs foreground chat, goal workers, and the optional memory worker. The managed STM server also runs under this account. |
+| **`pluto-tool`** | Runs local commands and stdio MCP servers in the guest workspace. The launcher supplies a clean environment. |
+
+The VM template uses **plain mode**, an empty host-mount list, disabled host-loopback access, and no built-in containers. The guest has outbound networking. A main model on the Mac can be reached through an explicitly configured model tunnel. The STM endpoint is guest-local. [Lima template](../pluto/vm/lima.yaml) · [VM provisioning](../pluto/vm/setup-vm.sh) · [Sandbox boundaries](../research/SANDBOXING.md#2-what-crosses-the-vm-boundary)
+
+### CPU, RAM, and disk
+
+| Resource | Current configuration |
+| --- | --- |
+| **Runtime VM** | Alpine 3.24, ARM64, VZ, **2 vCPUs**, **512 MiB configured RAM**, and a **4 GiB sparse disk** by default. |
+| **Build VM** | A separate Lima builder produces the Linux ARM64 executable. Pluto's CLI creates a new builder with **3 GiB RAM and an 8 GiB disk**. |
+| **STM inference** | **LFM2.5-350M QAD Q4_0**, ~219 MB on guest disk, served by `llama.cpp` on CPU at **`127.0.0.1:18092`**. One inference thread, one batch thread, one slot, **4,096 tokens** of context, and prompt caching disabled. |
+| **Main model** | Runs at the configured endpoint. Its compute and memory depend on where that endpoint runs. |
+
+In the earlier Python replay, the 350M model peaked at **377 MiB guest memory used** and a **1.32 s median update** under the 512 MiB VM configuration. That run used one paced synthetic conversation. A later live Lima smoke test verified shared STM with the Rust service, the real summarizer, and a fixture main-model endpoint. [Build command](../pluto/vm/vm) · [Benchmark](../experiments/pluto-memory/README.md#results)
+
+## Memory harness
+
+One VM has **one rolling STM summary and one bookmark per contributing chat**. The Rust worker runs in the background inside the Pluto service. A separate guest-local `llama.cpp` process generates summary proposals. The Rust worker is the sole publisher of summaries and bookmarks. The chat handler supplies the main model with read-only historical context and tells it that memory updates happen in the background.
+
+```mermaid
+flowchart LR
+    subgraph Foreground["Foreground · VM chat handler"]
+        Save["Save completed turn"]
+        Prompt["Build next model prompt"]
+    end
+    Transcript[("VM disk · ChatHistory")]
+    subgraph Background["Background · one Rust writer"]
+        Queue["Bounded Tokio queue · Job"]
+        Merge["Render saved events and validate proposal"]
+        Shared[("RAM · SharedSnapshot<br/>Summary + A:42, B:12")]
+        Queue --> Merge --> Shared
+        Shared -->|"Previous summary and source bookmark"| Merge
+    end
+    Local["Separate guest process · llama.cpp"]
+    Diag["VM chat Diagnostics"]
+
+    Save --> Transcript
+    Save -->|"Enqueue chat reference and saved sequence"| Queue
+    Transcript -->|"Read raw source messages and tool results"| Merge
+    Merge <-->|"Previous summary and events / proposed summary"| Local
+    Shared -->|"Read shared summary and active chat bookmark"| Prompt
+    Transcript -->|"Active chat's raw messages"| Prompt
+    Shared -->|"Live summary and bookmark map"| Diag
+    Merge -->|"Update events"| Diag
+    Prompt -->|"Context decision"| Diag
+```
+
+| Data type | Owner and location | Shape and use |
+| --- | --- | --- |
+| `ChatHistory` | Chat handler · guest disk | Ordered role/text pairs, optional timestamps, and recorded `ToolRun` values indexed by the initiating user message. Both paths can load it. |
+| `Job` | Chat handler → memory worker · RAM | Chat ID, saved path, target sequence, enqueue time, and trace reference. The bounded queue has eight slots and carries references to saved data. |
+| Model input | Memory worker · temporary RAM | Previous summary, up to two preceding messages, and the next batch with bounded recent tool-result excerpts. Routine successful terminal runs stay in the transcript. |
+| `SharedSnapshot` | Memory worker publishes · RAM | `text: String`, rendered prompt text, its local token count, and `through_seq_by_chat: BTreeMap<String, usize>`. One immutable snapshot is published through `Arc<Mutex<Arc<SharedSnapshot>>>`. |
+| `MemoryDiagnostics` | VM API → Desktop | Server status plus the current shared summary and bookmarks. The rotating JSONL event log records queue status, timings, token counts, failures, and use of STM. |
+
+### Update and prompt handoff
+
+The queue carries a chat reference and the latest saved sequence. The worker loads the saved transcript and supplies the memory model with the previous summary, up to two already-covered messages for context, and the next batch. It separates selected tool results from the new conversation and keeps successful terminal runs in the transcript. The prompt asks the STM model to preserve the trigger and corrected value as a future rule. The worker checks the result before publishing. Failed updates leave the last snapshot available for replay from its bookmark.
+
+**Example.** A published snapshot covers chat A through 42 and chat B through 12. B's message 13 is sent with the shared summary and B's raw message 13. When the worker finishes A's events 43–45, it publishes updated text and bookmarks **A:45, B:12** together. B can use that text on its next turn and still reads its own raw suffix from 13. A new chat can read the shared summary with bookmark zero.
+
+The worker processes up to three saved messages per batch. It allows **1,638 input tokens** including framing and **896 output tokens**, with a prompt target of up to **200 words**. The main prompt has a fixed **1,000-token STM budget**, measured with the local STM tokenizer when the snapshot is published. If the summary is unavailable or exceeds its allowance, the foreground uses saved history. The bookmark map stays internal. Each bookmark measures processing progress within its source chat. Summary text can still omit or misstate a fact.
+
+### Lifecycle and diagnostics
+
+STM is off by default. Enabling it provisions the guest runtime and downloads and verifies the model when needed. A service or VM restart clears the shared summary and bookmark map. The model weights and raw transcripts remain on disk. Long-term memory remains deferred. [Rust worker](../pluto/src/vm_memory.rs) · [Setup and diagnostics](../pluto/vm/README.md#short-term-memory)
+
+The VM diagnostics view shows the live summary, server status, and bookmark map. It also distinguishes a published summary from a summary actually included in a chat request. The earlier CPU replay and later live guest smoke test establish performance and cross-chat injection on their fixtures. Live reviews have also shown a bookmark advancing despite a missed correction. [Memory diagnostics](../pluto/vm/README.md#memory-diagnostics) · [CPU replay](../experiments/pluto-memory/README.md#results)
 
 ## System diagram
 
 ```mermaid
 flowchart TB
-    subgraph Host["Mac host"]
-        Desktop["Pluto Desktop<br/>Chat, jobs, schedules, and VM clock"]
-    end
+    Desktop["Mac · Pluto Desktop<br/>Chat, approvals, jobs, schedules, VM settings, diagnostics"]
+    Main["Configured main model<br/>Local or OpenAI-compatible profile"]
+    Remote["Remote HTTP MCP servers"]
 
-    Model["Configured model endpoint"]
-    RemoteMcp["Configured remote HTTP MCP servers"]
-
-    subgraph VM["Alpine VM"]
-        subgraph Root["root · service management"]
-            OpenRC["OpenRC and supervise-daemon"]
-            Cron["BusyBox crond"]
-            Crontab[("pluto-api crontab<br/>Recurring and one-time entries")]
-            OpenRC -->|"Start at boot"| Cron
-            Crontab -->|"Scheduled entries"| Cron
-        end
-
-        subgraph Service["pluto-api · Pluto service"]
-            Socket["Private Unix socket"]
-            Chat["Regular chat<br/>Live turn"]
-            Store[("Job queue and run state<br/>VM disk")]
-            Worker["Background job worker"]
+    subgraph VM["Lima VZ guest · Alpine ARM64"]
+        Cron["root · OpenRC and BusyBox cron"]
+        subgraph Service["pluto-api · Rust VM service"]
+            Api["Private Unix socket · typed API"]
+            Live["Foreground chat handler"]
+            Goals["Background goal workers"]
             Agent["Shared model and tool loop"]
-            Skills["find_skills searches registered skills<br/>load_skill reads instructions"]
-            Mcp["MCP catalog discovered at turn start<br/>find_tools exposes one matching schema"]
-            Settings[("Registered skill metadata and SKILL.md files")]
-
-            Socket -->|"Send"| Chat
-            Chat <-->|"Live turn"| Agent
-            Socket -->|"Submit or query run"| Store
-            Store <-->|"Claim job and save checkpoints"| Worker
-            Worker <-->|"Run goal / execution results"| Agent
-            Agent <-->|"Skill lookup or load"| Skills
-            Skills --> Settings
-            Agent <-->|"Tool listing and calls"| Mcp
+            Memory["Background STM worker"]
+            Skills["Skill registry and MCP discovery"]
         end
-
-        subgraph Tool["pluto-tool · local tool profile"]
-            Local["Terminal commands and stdio MCP servers"]
-            Workspace[("Guest workspace")]
-            Local --> Workspace
+        subgraph Disk["Guest disk"]
+            State[("Settings, transcripts, jobs, diagnostics")]
+            Models[("Verified GGUF weights")]
+            Workspace[("Tool workspace")]
         end
+        Llama["pluto-api · separate llama.cpp process"]
+        Tools["pluto-tool · terminal and stdio MCP"]
 
-        OpenRC -->|"Runs service as pluto-api"| Socket
-        Socket -->|"Save schedule via scoped crontab command"| Crontab
-        Cron -->|"Submits a due goal as pluto-api"| Socket
-        Agent -->|"Scoped sudo runs terminal commands"| Local
-        Mcp -->|"Scoped sudo launches stdio servers"| Local
+        Cron -->|"Starts service and submits due goals"| Api
+        Api -->|"Chat requests"| Live
+        Api <-->|"Settings and diagnostics"| State
+        Api -->|"Submit or query goal"| Goals
+        Live <-->|"Live turn"| Agent
+        Goals <-->|"Goal execution"| Agent
+        Live -->|"Saved range"| Memory
+        Memory -->|"Shared summary and bookmark for a later turn"| Live
+        Live <--> State
+        Goals <--> State
+        State -->|"Read saved transcript"| Memory
+        Memory -->|"Write diagnostic events"| State
+        Memory <--> Llama
+        Models --> Llama
+        Agent <--> Skills
+        Agent -->|"Scoped execution"| Tools
+        Tools <--> Workspace
     end
 
-    Desktop <-->|"Lima SSH"| Socket
-    Agent <-->|"Messages, available tool schemas, and tool calls"| Model
-    Mcp <-->|"Streamable HTTP"| RemoteMcp
+    Desktop <-->|"Lima SSH · Request / Response JSON"| Api
+    Agent <-->|"Messages, model replies, and tool calls"| Main
+    Skills <-->|"Discovery and remote calls"| Remote
 ```
 
-## Execution and account boundaries
+| Interface | Data and ownership |
+| --- | --- |
+| Desktop ↔ VM | Rust `Request` and `Response` enums serialized as newline-delimited JSON. Desktop reads status and streams chat updates over SSH. |
+| VM settings → main model | `ModelSettings` selects `LocalOnly` or `OpenAiCompatible`. Each `ModelProfile` holds the provider configuration, URL, model name, token environment reference, and context limit. |
+| Desktop or cron → goal worker | Saved goals and `GoalRun` state live on VM disk. Recurring and one-time schedules submit runs through the service. Goals reuse the model and tool loop. |
+| Agent → tools | Selected or discovered schemas, tool calls, results, and approval decisions. Local subprocesses run as `pluto-tool`. |
 
-- **Mac host.** Desktop sends requests over Lima SSH and streams regular chat replies. For background jobs, it gets a run ID and can reconnect to check the result. [VM transport](../pluto-desktop/src/desktop/vm_client.rs#L1419)
-- **Alpine root.** OpenRC manages Pluto and BusyBox cron. The service installs Desktop schedules through scoped access to the `pluto-api` crontab. Cron fires the scheduled submissions as `pluto-api`. [Service definition](../pluto/vm/pluto.init#L4) · [VM provisioning](../pluto/vm/setup-vm.sh#L10)
-- **`pluto-api`.** The service runs live chat and queued goals through the shared model and tool loop. Planner and Reviewer calls are proposed in the [Autopilot design](../research/AUTONOMOUS_RESEARCH.md#planner-and-reviewer).
-- **`pluto-tool`.** The service uses scoped sudo rules to launch terminal commands and local stdio MCP servers as the tool account. Those processes work in the guest workspace. [Tool account and sudo rules](../pluto/vm/setup-vm.sh#L5)
+### What the model can call
 
-[Implemented foundation](../research/AUTONOMOUS_RESEARCH.md#implemented-alpine-foundation) · [Operations guide](../pluto/vm/README.md#background-jobs)
-
-## What the model can call
-
-| Capability | Available on the first model request | Available on demand |
+| Capability | Initial request | On demand |
 | --- | --- | --- |
-| Local commands | `terminal`. VM Desktop chat also exposes package installation when enabled. | The terminal runs installed commands through the tool account. |
-| Registered skills | `find_skills` and `load_skill` when skills are registered. Picker selections preload their instructions. | `find_skills` returns up to three names and descriptions. `load_skill` returns the full instructions for a registered name. |
-| MCP tools | `find_tools` when discovered tools exist. Explicitly selected tools are callable immediately. Without a selection, all discovered schemas are available up front when there are at most three tools and 8 KiB of definitions. | `find_tools` makes the best match callable on the next model request. Pluto lists tools from configured servers at turn start. |
+| Local commands | `terminal`. VM Desktop chat also exposes package installation when enabled. | Terminal commands run installed executables under the guest tool account. |
+| Skills | `find_skills` and `load_skill` when skills are registered. Selected skills are preloaded. | `find_skills` returns up to three matches. `load_skill` supplies the selected instructions. |
+| MCP | Selected schemas are included immediately. Without a selection, initial schemas are included when the catalog fits the three-tool and 8 KiB limits. | `find_tools` can expose the matching schema on the next model request. |
 
-Pluto prepares separate in-memory BM25 search data for registered skills and discovered MCP tools at turn startup. Searches in the same turn reuse it. [BM25 search data](../research/TOOL_DISCOVERY.md#bm25-search-data-in-memory)
+Pluto builds in-memory BM25 indexes for skill and MCP discovery at turn startup and reuses them during the turn. [API types](../pluto/src/api.rs) · [Goal jobs and schedules](../pluto/vm/README.md#background-jobs) · [Tool discovery](../research/TOOL_DISCOVERY.md#bm25-search-data-in-memory)
 
 ## Diagram revisions
 
-When the diagram’s components, connections, or implementation status change, increment its revision and add a row below. Keep the research copy in sync. Git retains the previous diagram for each committed revision.
-
 | Revision | Date | Changes |
 | --- | --- | --- |
-| 4 | 2026-12-06 | Shows implemented services and model-facing skill and MCP discovery. Moves proposed Planner and Reviewer calls to the research design. |
-| 3 | 2026-11-28 | Added the VM local clock and one-time schedules. The VM removes a one-time trigger after it queues the run. |
-| 2 | 2026-11-28 | Added Desktop-managed schedules and the VM service’s scoped crontab update path. |
-| 1 | 2026-11-28 | Recorded the layered VM architecture, live chat and background job paths, and placement of the planned Autopilot calls. |
-
-## System diagram revision 5 · VM short-term memory
-
-2026-12-08
-
-### Example across two turns
-
-1. **Save the turn.** You tell Pluto, “Use PostgreSQL for this prototype.” Pluto saves the conversation and queues the saved message range for the memory worker.
-2. **Update memory in the background.** The worker asks the local model for a rolling summary and publishes it in RAM with a bookmark, such as “through message 42.”
-3. **Build the next prompt.** If your next message is 43 and the summary fits, Pluto sends the summary through 42 plus message 43. If the worker is still catching up, Pluto uses its last usable summary and the messages after that bookmark. With no usable summary, Pluto uses the saved history.
-
-**After a VM restart**, the RAM summary and bookmark are gone. The saved conversation and tool results are still on disk, so the worker can rebuild memory when you return to the chat and the local model is running again.
-
-### Foreground and background responsibilities
-
-| Owner | Runs where | Owns |
-| --- | --- | --- |
-| VM chat handler | Foreground task in the Pluto VM service | Saves the transcript and tool results, submits a chat reference and sequence, and chooses the context for each turn. |
-| Rust memory worker | Background Tokio task in the same Pluto VM service | Consumes the queue, reads saved events, and publishes each chat's RAM summary and bookmark together. |
-| `llama.cpp` | Separate CPU process inside the VM | Loads the 350M model and returns summary text. The Rust worker sets the bookmark. |
-
-The swimlane shows a turn finishing while the worker is still processing. On the next turn the chat handler reads whichever completed snapshot is available at that moment.
-
-```mermaid
-sequenceDiagram
-    actor Desktop
-    box Pluto VM service · one process
-        participant Chat as Foreground · chat handler
-        participant Disk as VM disk · saved transcript
-        participant Queue as RAM · bounded queue
-        participant Worker as Background · Rust worker
-        participant Snapshot as RAM · summary and bookmark
-    end
-    participant Local as Guest process · llama.cpp
-
-    Chat->>Disk: Save chat and tool results through message 42
-    Chat-)Queue: Submit chat reference and sequence 42
-    Queue-->>Worker: Deliver queued work
-    par Foreground completes the turn and can start the next
-        Chat-->>Desktop: Send the completed turn
-        Desktop->>Chat: Send message 43
-        Chat->>Snapshot: Read latest completed snapshot without waiting
-        alt Usable snapshot through message 42
-            Note right of Chat: Use summary through 42 and raw message 43
-        else Older usable snapshot
-            Note right of Chat: Use its summary and every newer message
-        else No usable snapshot
-            Note right of Chat: Use saved history
-        end
-    and Background updates short-term memory
-        Worker->>Disk: Read saved events through 42
-        Worker->>Snapshot: Read previous summary and bookmark
-        Worker->>Local: Summarize previous summary and new events
-        Local-->>Worker: Return summary text
-        Worker->>Snapshot: Publish summary and bookmark together
-    end
-```
-
-### Infrastructure and data flow
-
-```mermaid
-flowchart LR
-    Desktop["Pluto Desktop<br/>VM model settings and chat diagnostics"]
-    Main["Main model<br/>Configured chat endpoint"]
-
-    subgraph Guest["Alpine Linux guest · Lima"]
-        subgraph Service["Pluto VM service · pluto-api"]
-            Socket["Private VM API socket"]
-            Chat["Foreground chat and tool loop"]
-            Transcript[("Saved chat and tool results<br/>VM disk")]
-            Queue["Bounded queue<br/>Chat reference and latest saved sequence"]
-            Worker["Rust memory worker<br/>Summarizes batches of saved events"]
-            Snapshot[("RAM snapshot<br/>Summary and bookmark")]
-            Context["Build context for the next turn"]
-            Diagnostics[("Per-chat diagnostics<br/>Queue, updates, and context decisions")]
-
-            Socket -->|"Send message or change settings"| Chat
-            Chat -->|"Save chat messages and tool results"| Transcript
-            Chat -->|"At turn boundaries, when enabled"| Queue
-            Queue --> Worker
-            Transcript -->|"Read original events through queued sequence"| Worker
-            Snapshot -->|"Previous summary"| Worker
-            Worker -->|"Publish summary and bookmark together"| Snapshot
-            Snapshot -->|"Read latest completed snapshot"| Context
-            Transcript -->|"Newer messages, or saved history if summary is skipped"| Context
-            Chat -->|"Current user message stays in the raw suffix"| Context
-            Chat -->|"Queue and context decisions"| Diagnostics
-            Worker -->|"Bookmark changes, timings, tokens, and failures"| Diagnostics
-            Diagnostics -->|"Read chat diagnostics"| Socket
-        end
-
-        Local["Dedicated llama.cpp endpoint<br/>LFM2.5-350M QAD Q4_0 · guest CPU"]
-        Worker <-->|"Loopback request and updated summary"| Local
-    end
-
-    Desktop <-->|"Lima SSH"| Socket
-    Context -->|"Summary within budget and raw messages"| Main
-    Main -->|"Replies and tool calls"| Chat
-```
-
-Short-term memory is off by default and can be enabled in the VM's model settings. The chat loop can proceed while the worker runs. An enabled turn uses a completed snapshot when it fits the configured context budget, with a provisional cap of 2%. The saved transcript is also the replay source after a service restart. The worker's diagnostics record metadata. The existing model payload capture setting controls whether the main model's full input is logged.
-
-The Rust service path was exercised with mock model endpoints. The earlier CPU benchmark ran the real 350M model in Lima using the experimental harness. Long-term consolidation remains a design note.
-
-[Rust worker](../pluto/src/vm_memory.rs) · [VM setup and diagnostics](../pluto/vm/README.md#short-term-memory) · [Memory design](Pluto_Memory_Harness_System_Design.md)
+| 7 | 2026-12-08 | Reorganized the current architecture into sandbox, memory harness, and complete system views with execution profiles, data types, and resource boundaries. |
+| 6 | 2026-12-08 | Added shared STM with one bookmark per chat. |
+| 5 | 2026-12-08 | Added the VM STM worker, context flow, and diagnostics. |
+| 4 | 2026-12-06 | Added implemented skill and MCP discovery and linked proposed Autopilot roles. |
+| 3 | 2026-11-28 | Added the VM clock and one-time schedules. |
+| 2 | 2026-11-28 | Added Desktop-managed schedules and scoped crontab updates. |
+| 1 | 2026-11-28 | Recorded the layered VM, chat, and background job architecture. |

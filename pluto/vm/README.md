@@ -538,35 +538,58 @@ The fixture checks folder transfers, model settings, skill and MCP selection, to
 
 ## Short-term memory
 
-VM chat short-term memory is off by default. To try it, provision a dedicated CPU
-model endpoint **inside the guest**, then enable **Short-term memory** in the
-VM's **Settings → Model** and save. Set the main model's context limit in the
-same settings so Pluto can budget summary injection. The summarizer uses a
-separate endpoint from the main chat model.
+VM chat short-term memory is off by default. Update the VM's Pluto installation
+to get automatic provisioning. Then enable **Short-term memory** in the VM's
+**Settings → Model** and save. Pluto allows up to 1,000 tokens of rendered
+STM, counted with the local memory model's tokenizer.
 
-In a guest shell, install the runtime once and download the pinned checkpoint:
+The first enable provisions Alpine's `llama-server` and `llama.cpp-cpu` packages
+and downloads the pinned 219 MB LFM2.5-350M QAD Q4_0 checkpoint. Pluto verifies
+the SHA-256 before caching the model in `/var/lib/pluto/memory`. It starts the
+server as the Pluto service account on guest loopback at `127.0.0.1:18092`, using
+one CPU inference thread and a 4,096-token context. This setup runs in the
+background and needs guest network access on the first install. Lima port
+forwarding is unnecessary.
+
+To check the endpoint after setup, run:
 
 ```sh
-sudo apk add llama-server llama.cpp-cpu
-mkdir -p ~/pluto-memory
-cd ~/pluto-memory
-curl -fL -o LFM2.5-350M-QAD-Q4_0.gguf \
-  https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/resolve/657e078/LFM2.5-350M-QAD-Q4_0.gguf
-printf '%s\n' '3d10b6ab8fc91a919534b9558e266255aca0bbc7f6d015963599aa9e74e05b1d  LFM2.5-350M-QAD-Q4_0.gguf' | sha256sum -c
-llama-server -m LFM2.5-350M-QAD-Q4_0.gguf --host 127.0.0.1 --port 18092 \
-  -ngl 0 -t 1 -tb 1 -c 4096 -np 1 --no-warmup --no-context-shift
+limactl shell --workdir=/ pluto curl -fsS http://127.0.0.1:18092/health
 ```
 
-Leave this dedicated guest endpoint running while using the feature. Pluto
-summarizes saved chat messages and recorded tool results asynchronously and
-keeps the summary and bookmark in RAM. The original chat is the replay source.
-If the endpoint is unavailable or the summary cannot fit the main model's
-configured budget, Pluto can send the saved chat history. Disabling the feature
-stops new memory updates and clears the RAM snapshots.
+Replace `pluto` with the VM instance name if needed. If you have a manually started
+server on that port, stop it before using the managed server. The updater
+reports setup failures in the Pluto service log and the worker retries on
+subsequent chat activity. Chat continues using available history while setup
+runs.
 
-Open a VM chat's **Diagnostics** and choose **Memory diagnostics** in the event
-filter. Select **All messages** to follow bookmarks across turns. The events
-show whether a turn used its summary, queue and update timings, token counts,
-bookmark changes, and why an update was skipped or failed. These events
-contain metadata only. If model payload capture is enabled, the existing
-input payload can still contain the summary sent to the main model.
+Disabling STM stops the managed server and clears the RAM snapshots. The
+downloaded packages and verified model stay available. A VM restart starts
+the server again if STM is enabled, and the saved transcript remains the
+source for rebuilding the summaries.
+
+### Memory diagnostics
+
+Open a VM chat's **Diagnostics** to see whether the memory server is
+**Disabled**, **Setting up or starting**, **Running**, or **Unavailable**.
+Expand **Current short-term memory** to read the shared summary and inspect the
+active chat's bookmark or the full bookmark map. Use **Refresh** to check again.
+A new chat can read the published summary before it contributes any events.
+
+Choose **Memory diagnostics** in the event filter and **All messages** to follow
+updates across turns.
+
+| Event | What to check |
+| --- | --- |
+| `memory_queue` | Which saved sequence was queued, or whether the queue was full. |
+| `memory_update_started` | Starting bookmark, requested bookmark, and queue wait. |
+| `memory_snapshot_published` | New bookmark, summary change, rendered token count, and update time. |
+| `memory_context` | Whether the main model received STM or used saved history, with the fixed budget and measured token count. |
+| `memory_runtime_failed` | Whether automatic setup or server startup failed. |
+| `memory_update_failed` | Failure category and the bookmark still in effect. |
+
+A published bookmark shows which messages the worker processed. To verify a
+correction, inspect the summary text and check for `memory_context.status = used`
+on a later turn. Memory events contain metadata. The existing model payload
+capture setting controls whether the injected summary appears inside captured
+main-model requests. [Memory harness architecture](../../docs/architecture.md#memory-harness)

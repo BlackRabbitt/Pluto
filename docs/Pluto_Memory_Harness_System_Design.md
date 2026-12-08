@@ -11,14 +11,14 @@ Pluto should carry relevant decisions, preferences, and lessons into later sessi
 ## 2. System Architecture & RAM Structures
 
 ```text
-Conversation events ──► ordered raw buffer ──► CPU summarizer
-                              │                       │
-                              │                       ▼
-                              │              STM snapshot in RAM
-                              │                       │
-                              │                       ├──► background LTM consolidation
-                              ▼                       ▼                   │
-                        Foreground context assembly ◄────────────────────┘
+Conversation events ──► ordered event log
+                         ├──► STM queue ──► CPU summarizer ──► RAM snapshot
+                         └──► LTM queue ───────────────────────────┐
+                                                                  ▼
+                                  RAM snapshot ──► LTM consolidation
+                                                         │
+                                                         ▼
+                                                 Durable memory store
 ```
 
 Each chat has a FIFO `VecDeque`. Append at the back and retire the covered prefix from the front. A chat registry can use a `HashMap` keyed by chat ID when needed.
@@ -92,7 +92,17 @@ Target a stored summary around **15%** of the context window to leave room for f
 2. **Above the 30% normal input limit**, borrow from the 20% reserve when consolidation is delayed. Record `consolidation_delayed` when first entering this state.
 3. **At the expanded limit**, process smaller contiguous batches and spill excess raw events to disk. An oversized event can be processed in bounded chunks or represented by a bounded excerpt with a reference to the original. Advance the STM bookmark past that event only after its chosen representation has been incorporated. Preserve the current user message in the foreground and surface a warning if pending context cannot fit its prompt budget.
 
-### Watermarks
+### Deferred design note on long-term consolidation
+
+The long-term memory architecture is open. The flow below records an idea for later review. The event queue, consolidation policy, and storage schema are proposals.
+
+Each incoming event is available to both consumers. The STM queue feeds the rolling summary. The LTM queue retains ordered references to the original conversation events so consolidation can recover facts the summary dropped. Both queues can reference the same durable event records.
+
+When consolidation starts, capture a completed STM snapshot and read the original events after the last LTM bookmark through that snapshot's bookmark. Use the summary to orient the pass and the original events to verify scope, corrections, and durable facts, including details absent from the summary. If a batch is too large, process a smaller contiguous range and advance only through the events processed by the successful commit. Events beyond that range stay pending.
+
+Publishing STM can retire events from its own pending buffer. Preserve the underlying event records until LTM has committed through them or they remain recoverable from the saved transcript. A bookmark records processing progress. Fact retention still needs to be measured against the original conversation.
+
+### Bookmarks
 
 - **STM `through_seq`** advances when the summary is published in RAM.
 - **LTM `through_seq`** advances when the consolidation results commit durably. A failed consolidation leaves its previous bookmark in place.
@@ -101,6 +111,10 @@ Target a stored summary around **15%** of the context window to leave room for f
 STM can advance while LTM is pending. When an LTM batch commits, later STM updates can remove redundant durable details while retaining active decisions and unresolved work. The LTM bookmark records consolidation progress. A rolling summary may still contain relevant details whose sources precede that bookmark.
 
 ## 4. Foreground Context Assembly
+
+Target **1% of the main model's effective context window** for the rendered STM section, with a provisional hard cap of **2%**. For a 32,768-token window that is roughly 328 tokens at target and a 655-token cap. Count the rendered section, including its framing, with the main model's tokenizer. The actual allowance can be lower when the turn needs space for instructions, the current user message, and the reply.
+
+This budget applies to STM injected into the main model. The background summarizer uses its own token budget from the previous section. If a stored snapshot exceeds the foreground allowance, render a compact view that prioritizes the active goal, current decisions and corrections, and unresolved work. Keep the original snapshot and its bookmark available for the next background update.
 
 If the committed STM snapshot covers events 1–40 and the worker is processing 41–45 when event 46 arrives, the foreground uses the summary through 40 plus the available raw suffix through 46. After publication through 45, the raw suffix starts at 46.
 
@@ -166,15 +180,17 @@ CREATE TABLE IF NOT EXISTS episodic_lessons (
 );
 ```
 
-## 6. CPU Model Candidates and First Experiment
+## 6. Short-Term Model and Evaluation
 
-Pluto's [checked-in VM defaults](../pluto/vm/lima.yaml) are ARM64, two vCPUs, and 512 MiB RAM. Start with one shared CPU-only `llama.cpp` worker, one inference thread, and a 4,096-token context. The worker's inference task is text summarization. Model file sizes exclude the context cache, inference runtime, and Pluto itself.
+Pluto's [checked-in VM defaults](../pluto/vm/lima.yaml) are ARM64, two vCPUs, and 512 MiB RAM. Use **Liquid AI LFM2.5-350M QAD Q4_0** as the initial short-term summarizer. Start with one shared CPU-only `llama.cpp` worker, one inference thread, and a 4,096-token context. The worker's inference task is text summarization. Model file sizes exclude the context cache, inference runtime, and Pluto itself.
 
 | Candidate | GGUF weight file | Role |
 | --- | ---: | --- |
-| [Liquid AI LFM2.5-230M QAD Q4_0](https://huggingface.co/LiquidAI/LFM2.5-230M-GGUF/tree/main) | 149 MB | First candidate for the smallest footprint |
-| [Liquid AI LFM2.5-350M QAD Q4_0](https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/tree/main) | 219 MB | Comparison candidate for retaining details across rewrites |
+| [Liquid AI LFM2.5-230M QAD Q4_0](https://huggingface.co/LiquidAI/LFM2.5-230M-GGUF/tree/main) | 149 MB | Smaller benchmark baseline |
+| [Liquid AI LFM2.5-350M QAD Q4_0](https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/tree/main) | 219 MB | Selected short-term summarizer |
 
-Replay the same conversations through both models over several updates. Check whether the rolling summary retains the active goal, scoped corrections such as a prototype moving from SQLite to Postgres, and unresolved work. Measure peak guest memory, backlog growth, and foreground latency under load before choosing a default. These candidates have yet to be benchmarked in Pluto's VM.
+In the [CPU replay](../experiments/pluto-memory/README.md#results), the 350M model completed four updates at the baseline VM resources. It kept the scoped database correction but repeated its summary on the last two updates and missed new decisions. Treat this as a quality baseline from one synthetic conversation.
 
-Pause the STM worker across an incoming turn and inspect the foreground prompt before and after the watermark advances. Then pause LTM consolidation long enough to exercise reserve usage and disk spill. Verify the newest user message remains available and neither bookmark advances ahead of its corresponding output.
+Evaluate the selected model on additional conversations with corrections, scope changes, completed work, and unresolved tasks. If prompt and input-format changes leave recurring failures, fine-tune the 350M model on short-term memory updates using previous summaries, new event batches, and expected updated summaries. Evaluate on held-out conversations and recheck the quantized model's quality and resource usage in the VM.
+
+Pause the STM worker across an incoming turn and inspect the foreground prompt before and after the STM bookmark advances. Then pause LTM consolidation long enough to exercise reserve usage and disk spill. Verify the newest user message remains available and neither bookmark advances ahead of its corresponding output.

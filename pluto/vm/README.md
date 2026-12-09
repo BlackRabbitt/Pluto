@@ -568,6 +568,14 @@ downloaded packages and verified model stay available. A VM restart starts
 the server again if STM is enabled, and the saved transcript remains the
 source for rebuilding the summaries.
 
+### Background jobs and schedules
+
+When STM is enabled, manual, one-time, and recurring goal runs use the latest
+published shared summary at startup. After a run saves its outcome, the memory
+worker can summarize its prompt, result, and recorded tool activity. Each run
+has a `job-<run-id>` bookmark. **Continue in Chat** uses the same ID, so a run
+already covered by STM can continue from its existing bookmark.
+
 ### Memory diagnostics
 
 Open a VM chat's **Diagnostics** to see whether the memory server is

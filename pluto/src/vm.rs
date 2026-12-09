@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail, ensure};
 use pluto::{
     agent::{self, ApprovalDecision, Event, ModelPhase, ToolPhase, TurnSelection},
     api::{
-        ApprovalScope, ChatActivityUpdate, ChatSummary, ChatUpdate, GoalRunState, Request,
-        Response, read_message, write_message,
+        ApprovalScope, ChatActivityUpdate, ChatSummary, ChatUpdate, Request, Response,
+        read_message, write_message,
     },
     diagnostics::{self, LogSender, Trace},
     history::{ChatEntry, ChatHistory, ChatStore, TurnMemory},
@@ -218,14 +218,34 @@ impl Service {
     async fn goal_worker(self: Arc<Self>) {
         loop {
             match self.jobs.claim() {
-                Ok(Some((job, mut cancelled))) => {
+                Ok(Some((mut job, mut cancelled))) => {
+                    let chat_id = job.chat_id();
+                    let trace = Arc::new(
+                        Trace::new(Some(self.log.clone()), Some(&chat_id))
+                            .with_payload_capture(false),
+                    );
+                    let mut memory = TurnMemory::default();
                     let result = tokio::select! {
                         biased;
                         _ = &mut cancelled => Err(anyhow::anyhow!("Goal run cancelled")),
-                        result = self.run_goal(&job) => result,
+                        result = self.run_goal(&job, &trace, &mut memory) => result,
                     };
-                    if let Err(error) = self.jobs.finish(job, result) {
-                        eprintln!("Could not save the goal run outcome: {error:#}");
+                    match self.jobs.finish(&mut job, result, memory.current) {
+                        Ok(true)
+                            if Config::load_from(&self.settings)
+                                .is_ok_and(|config| config.short_term_memory) =>
+                        {
+                            match self.jobs.run_path(&job.run.run_id) {
+                                Ok(path) => {
+                                    self.short_term.ingest_goal(chat_id, path, &trace).await
+                                }
+                                Err(error) => {
+                                    eprintln!("Could not queue goal run memory: {error:#}")
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => eprintln!("Could not save the goal run outcome: {error:#}"),
                     }
                 }
                 Ok(None) => self.jobs.ready.notified().await,
@@ -237,9 +257,20 @@ impl Service {
         }
     }
 
-    async fn run_goal(&self, job: &Job) -> Result<String> {
+    async fn run_goal(&self, job: &Job, trace: &Trace, memory: &mut TurnMemory) -> Result<String> {
         let config = self.runtime_config()?;
-        let trace = Trace::new(Some(self.log.clone()), None);
+        if config.short_term_memory {
+            let limit = config.models.profile(config.models.mode).context_limit;
+            memory.short_term_context = self
+                .short_term
+                .read(&job.chat_id(), 1, limit, trace)
+                .map(|(_, context)| context);
+        } else {
+            trace.record(
+                "memory_context",
+                || serde_json::json!({"status": "disabled", "active_user_index": 1}),
+            );
+        }
         let emit = |event| {
             if let Event::Approve(request, reply) = event {
                 let decision = if request
@@ -254,15 +285,16 @@ impl Service {
                 let _ = reply.send(decision);
             }
         };
-        agent::chat(
+        agent::chat_with_memory(
             config.clone(),
             vec![("user".to_owned(), job.prompt.clone())],
             None,
             TurnSelection::default(),
             None,
             &self.cooldowns,
-            &trace,
+            trace,
             emit,
+            memory,
         )
         .await
     }
@@ -420,24 +452,7 @@ impl Service {
             Request::OpenChat { chat_id } => (None, Some(chat_id), false),
             Request::ContinueGoalRun { run_id } => {
                 let job = self.jobs.load_job(&run_id)?;
-                let mut history = ChatHistory::default();
-                history.push("user", job.prompt);
-                let status = match job.run.state {
-                    GoalRunState::Complete => None,
-                    GoalRunState::Failed => Some("The background run failed."),
-                    GoalRunState::Cancelled => Some("The background run was cancelled."),
-                    GoalRunState::Interrupted => Some("The background run was interrupted."),
-                    GoalRunState::Skipped => Some("The background run was skipped."),
-                    GoalRunState::Queued | GoalRunState::Running => {
-                        bail!("Wait for the background run to finish before continuing it in Chat")
-                    }
-                };
-                let result = match (status, job.run.outcome) {
-                    (None, outcome) => outcome.context("Run result is missing")?,
-                    (Some(status), None) => status.into(),
-                    (Some(status), Some(outcome)) => format!("{status}\n\n{outcome}"),
-                };
-                history.push("assistant", result);
+                let history = job.chat_history()?;
                 let path = store.open_job_chat(&run_id, &history)?;
                 let id = ChatStore::chat_id(&path).context("Invalid background chat ID")?;
                 (None, Some(id.to_owned()), false)

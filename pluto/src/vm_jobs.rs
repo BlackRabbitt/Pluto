@@ -1,7 +1,7 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use pluto::{
     api::{BackgroundJobs, GoalRun, GoalRunState, GoalRunSummary},
-    history::valid_run_id,
+    history::{ChatHistory, ToolRun, valid_run_id},
     tools::valid_name,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -22,7 +22,42 @@ pub struct Job {
     #[serde(flatten)]
     pub run: GoalRun,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tool_runs: Vec<ToolRun>,
     created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl Job {
+    pub fn from_path(path: &Path) -> Result<Self> {
+        read(path).context("Could not read the saved goal run")
+    }
+
+    pub fn chat_id(&self) -> String {
+        format!("job-{}", self.run.run_id)
+    }
+
+    pub fn chat_history(&self) -> Result<ChatHistory> {
+        let status = match self.run.state {
+            GoalRunState::Complete => None,
+            GoalRunState::Failed => Some("The background run failed."),
+            GoalRunState::Cancelled => Some("The background run was cancelled."),
+            GoalRunState::Interrupted => Some("The background run was interrupted."),
+            GoalRunState::Skipped => Some("The background run was skipped."),
+            GoalRunState::Queued | GoalRunState::Running => {
+                bail!("Wait for the background run to finish before continuing it in Chat")
+            }
+        };
+        let result = match (status, &self.run.outcome) {
+            (None, outcome) => outcome.clone().context("Run result is missing")?,
+            (Some(status), None) => status.into(),
+            (Some(status), Some(outcome)) => format!("{status}\n\n{outcome}"),
+        };
+        let mut history = ChatHistory::default();
+        history.push("user", self.prompt.clone());
+        history.remember_tool_runs(self.tool_runs.clone());
+        history.push("assistant", result);
+        Ok(history)
+    }
 }
 
 pub struct Jobs {
@@ -201,6 +236,7 @@ impl Jobs {
             },
             prompt,
             created_at,
+            tool_runs: Vec::new(),
         };
         self.write_job(&job)?;
         if !overlap {
@@ -248,19 +284,36 @@ impl Jobs {
         Ok(job.run)
     }
 
-    pub fn finish(&self, mut job: Job, result: Result<String>) -> Result<()> {
+    pub fn finish(
+        &self,
+        job: &mut Job,
+        result: Result<String>,
+        tool_runs: Vec<ToolRun>,
+    ) -> Result<bool> {
         let mut state = self.state()?;
         let run_id = job.run.run_id.clone();
-        if self.load_job(&run_id)?.run.state == GoalRunState::Running {
-            (job.run.state, job.run.outcome) = match result {
-                Ok(answer) => (GoalRunState::Complete, Some(answer)),
-                Err(error) => (GoalRunState::Failed, Some(format!("{error:#}"))),
-            };
-            self.write_job(&job)?;
+        let stored = self.load_job(&run_id)?;
+        let should_ingest = matches!(
+            stored.run.state,
+            GoalRunState::Running | GoalRunState::Cancelled
+        );
+        if should_ingest {
+            if stored.run.state == GoalRunState::Running {
+                (job.run.state, job.run.outcome) = match result {
+                    Ok(answer) => (GoalRunState::Complete, Some(answer)),
+                    Err(error) => (GoalRunState::Failed, Some(format!("{error:#}"))),
+                };
+            } else {
+                // Cancellation wins the user-visible state, but completed tool
+                // effects still belong in the persisted run and memory transcript.
+                job.run = stored.run;
+            }
+            job.tool_runs = tool_runs;
+            self.write_job(job)?;
         }
         state.active.remove(&run_id);
         state.outstanding.remove(&run_id);
-        Ok(())
+        Ok(should_ingest)
     }
 
     fn state(&self) -> Result<MutexGuard<'_, State>> {
@@ -285,7 +338,7 @@ impl Jobs {
         write(&self.run_path(&job.run.run_id)?, job)
     }
 
-    fn run_path(&self, run_id: &str) -> Result<PathBuf> {
+    pub(crate) fn run_path(&self, run_id: &str) -> Result<PathBuf> {
         ensure!(valid_run_id(run_id), "Invalid run ID");
         Ok(self.directory.join("runs").join(format!("{run_id}.json")))
     }
@@ -369,12 +422,12 @@ mod tests {
                 jobs.status(&cancelled.run_id)?.state,
                 GoalRunState::Cancelled
             );
-            let (job, mut cancellation) = jobs.claim()?.context("Expected recovered work")?;
+            let (mut job, mut cancellation) = jobs.claim()?.context("Expected recovered work")?;
             assert_eq!(job.run.run_id, queued.run_id);
             assert_eq!(job.prompt, "Edited brief");
             jobs.cancel(&queued.run_id)?;
             cancellation.try_recv()?;
-            jobs.finish(job, Ok("late answer".into()))?;
+            assert!(!jobs.finish(&mut job, Ok("late answer".into()), Vec::new())?);
             assert_eq!(jobs.status(&queued.run_id)?.state, GoalRunState::Cancelled);
             assert!(jobs.claim()?.is_none());
             let pending = jobs.submit("first".into(), None)?;

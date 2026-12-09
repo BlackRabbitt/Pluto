@@ -1,3 +1,4 @@
+use crate::vm_jobs::Job as GoalJob;
 use anyhow::{Context, Result, ensure};
 use pluto::{
     api::{MemoryDiagnostics, MemoryServerStatus, MemorySnapshot},
@@ -47,9 +48,14 @@ impl SharedSnapshot {
     }
 }
 
+enum Source {
+    Chat(PathBuf),
+    GoalRun(PathBuf),
+}
+
 struct Job {
     chat_id: String,
-    path: PathBuf,
+    source: Source,
     through_seq: usize,
     queued_at: Instant,
     trace: Arc<Trace>,
@@ -189,27 +195,48 @@ impl MemoryHarness {
         if through_seq > 0
             && let Some(chat_id) = ChatStore::chat_id(path)
         {
-            // The saved chat is the backlog. A full notification queue can catch up on
-            // the next turn without allocating a second copy of the pending events.
-            let result = self.queue.try_send(Job {
-                chat_id: chat_id.into(),
-                path: path.into(),
+            self.enqueue(
+                chat_id.into(),
+                Source::Chat(path.into()),
                 through_seq,
-                queued_at: Instant::now(),
-                trace: Arc::clone(trace),
-            });
-            let status = match result {
-                Ok(()) => "queued",
-                Err(mpsc::error::TrySendError::Full(_)) => "queue_full",
-                Err(mpsc::error::TrySendError::Closed(_)) => "worker_unavailable",
-            };
-            trace.record("memory_queue", || {
-                json!({
-                    "status": status,
-                    "requested_bookmark": through_seq,
-                })
-            });
+                trace,
+            );
         }
+    }
+
+    pub(crate) async fn ingest_goal(&self, chat_id: String, path: PathBuf, trace: &Arc<Trace>) {
+        // Completed goals have no next turn to recover a notification dropped under load.
+        let job = Job {
+            chat_id,
+            source: Source::GoalRun(path),
+            through_seq: 2,
+            queued_at: Instant::now(),
+            trace: Arc::clone(trace),
+        };
+        let status = if self.queue.send(job).await.is_ok() {
+            "queued"
+        } else {
+            "worker_unavailable"
+        };
+        record_queue(trace, 2, status);
+    }
+
+    fn enqueue(&self, chat_id: String, source: Source, through_seq: usize, trace: &Arc<Trace>) {
+        // The saved chat is the backlog. A full notification queue can catch up on
+        // the next turn without allocating a second copy of the pending events.
+        let result = self.queue.try_send(Job {
+            chat_id,
+            source,
+            through_seq,
+            queued_at: Instant::now(),
+            trace: Arc::clone(trace),
+        });
+        let status = match result {
+            Ok(()) => "queued",
+            Err(mpsc::error::TrySendError::Full(_)) => "queue_full",
+            Err(mpsc::error::TrySendError::Closed(_)) => "worker_unavailable",
+        };
+        record_queue(trace, through_seq, status);
     }
 
     pub(crate) fn clear(&self) {
@@ -248,6 +275,15 @@ impl MemoryHarness {
         }));
         (status == "used").then(|| (bookmark, snapshot.rendered.clone()))
     }
+}
+
+fn record_queue(trace: &Trace, through_seq: usize, status: &str) {
+    trace.record("memory_queue", || {
+        json!({
+            "status": status,
+            "requested_bookmark": through_seq,
+        })
+    });
 }
 
 fn record_update_failure(published: &PublishedSnapshot, job: &Job, error: &anyhow::Error) {
@@ -387,8 +423,10 @@ async fn process(
     if !Config::load_from(settings)?.short_term_memory {
         return Ok(());
     }
-    let store = ChatStore::beside(settings);
-    let history = store.read(&job.path)?;
+    let history = match &job.source {
+        Source::Chat(path) => ChatStore::beside(settings).read(path)?,
+        Source::GoalRun(path) => GoalJob::from_path(path)?.chat_history()?,
+    };
     let end = history.messages().len().min(job.through_seq);
     let mut snapshot = get_snapshot(published);
     let mut bookmark = snapshot.bookmark(&job.chat_id);

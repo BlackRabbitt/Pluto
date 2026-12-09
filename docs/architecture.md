@@ -58,10 +58,10 @@ One VM has **one rolling STM summary and one bookmark per contributing chat**. T
 ```mermaid
 flowchart LR
     subgraph Foreground["Foreground · VM chat handler"]
-        Save["Save completed turn"]
-        Prompt["Build next model prompt"]
+        Save["Save completed turn or goal outcome"]
+        Prompt["Build next chat or goal prompt"]
     end
-    Transcript[("VM disk · ChatHistory")]
+    Transcript[("VM disk · ChatHistory or GoalRun")]
     subgraph Background["Background · one Rust writer"]
         Queue["Bounded Tokio queue · Job"]
         Merge["Render saved events and validate proposal"]
@@ -77,7 +77,7 @@ flowchart LR
     Transcript -->|"Read raw source messages and tool results"| Merge
     Merge <-->|"Previous summary and events / proposed summary"| Local
     Shared -->|"Read shared summary and active chat bookmark"| Prompt
-    Transcript -->|"Active chat's raw messages"| Prompt
+    Transcript -->|"Active chat history or saved goal prompt"| Prompt
     Shared -->|"Live summary and bookmark map"| Diag
     Merge -->|"Update events"| Diag
     Prompt -->|"Context decision"| Diag
@@ -86,14 +86,14 @@ flowchart LR
 | Data type | Owner and location | Shape and use |
 | --- | --- | --- |
 | `ChatHistory` | Chat handler · guest disk | Ordered role/text pairs, optional timestamps, and recorded `ToolRun` values indexed by the initiating user message. Both paths can load it. |
-| `Job` | Chat handler → memory worker · RAM | Chat ID, saved path, target sequence, enqueue time, and trace reference. The bounded queue has eight slots and carries references to saved data. |
+| Memory queue job | Chat or goal runner → memory worker · RAM | Source ID, saved chat or run path, target sequence, enqueue time, and trace reference. The bounded queue has eight slots. |
 | Model input | Memory worker · temporary RAM | Previous summary, up to two preceding messages, and the next batch with bounded recent tool-result excerpts. Routine successful terminal runs stay in the transcript. |
 | `SharedSnapshot` | Memory worker publishes · RAM | `text: String`, rendered prompt text, its local token count, and `through_seq_by_chat: BTreeMap<String, usize>`. One immutable snapshot is published through `Arc<Mutex<Arc<SharedSnapshot>>>`. |
 | `MemoryDiagnostics` | VM API → Desktop | Server status plus the current shared summary and bookmarks. The rotating JSONL event log records queue status, timings, token counts, failures, and use of STM. |
 
 ### Update and prompt handoff
 
-The queue carries a chat reference and the latest saved sequence. The worker loads the saved transcript and supplies the memory model with the previous summary, up to two already-covered messages for context, and the next batch. It separates selected tool results from the new conversation and keeps successful terminal runs in the transcript. The prompt asks the STM model to preserve the trigger and corrected value as a future rule. The worker checks the result before publishing. Failed updates leave the last snapshot available for replay from its bookmark.
+The queue carries a saved chat or goal-run reference and the latest sequence. Manual and scheduled goals read the shared snapshot before execution. When a goal finishes, the service persists its outcome and recorded tool activity, then queues that saved run for STM processing under `job-<run-id>`. That ID is stable when the user continues the run in chat. Separate scheduled occurrences have separate run IDs and bookmarks; they still read and contribute to the same shared summary. The worker supplies the memory model with the previous summary, up to two already-covered messages for context, and the next batch. It separates selected tool results from the new conversation and keeps successful terminal runs in the transcript. The prompt asks the STM model to preserve the trigger and corrected value as a future rule. The worker checks the result before publishing. Failed updates leave the last snapshot available for replay from its bookmark.
 
 **Example.** A published snapshot covers chat A through 42 and chat B through 12. B's message 13 is sent with the shared summary and B's raw message 13. When the worker finishes A's events 43–45, it publishes updated text and bookmarks **A:45, B:12** together. B can use that text on its next turn and still reads its own raw suffix from 13. A new chat can read the shared summary with bookmark zero.
 
@@ -138,6 +138,7 @@ flowchart TB
         Live <-->|"Live turn"| Agent
         Goals <-->|"Goal execution"| Agent
         Live -->|"Saved range"| Memory
+        Goals <-->|"Read STM and enqueue persisted outcome"| Memory
         Memory -->|"Shared summary and bookmark for a later turn"| Live
         Live <--> State
         Goals <--> State

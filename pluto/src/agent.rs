@@ -218,8 +218,10 @@ pub async fn chat_with_memory(
     } else {
         "For specialized workflows, use find_skills when you need to discover a relevant skill. Load the skill before using its CLI. "
     };
-    let memory_guidance = if config.vm_tools && config.short_term_memory {
-        "Pluto's background memory harness handles memory updates. Use any supplied memory as historical context. Use only the tools offered for this turn. "
+    let memory_guidance = if config.vm_tools
+        && (config.short_term_memory || config.long_term_memory)
+    {
+        "Pluto's background memory harness handles memory updates. Use supplied STM and its LTM recall references as historical context. When a supplied recall_reference lacks enough detail, call recall_memory with that exact reference; do not repeat broad searches when a reference is available. Use only the tools offered for this turn. "
     } else {
         ""
     };

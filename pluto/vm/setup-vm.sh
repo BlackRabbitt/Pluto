@@ -8,7 +8,7 @@ if ! command -v apk >/dev/null 2>&1; then
     exit 1
 fi
 
-apk add --no-progress sudo ca-certificates zip unzip tzdata git curl ripgrep python3 nodejs npm jq
+apk add --no-progress sudo ca-certificates zip unzip tzdata git curl ripgrep python3 nodejs npm jq sqlite
 id pluto-api >/dev/null 2>&1 || adduser -D -H -s /sbin/nologin -h /var/lib/pluto pluto-api
 id pluto-tool >/dev/null 2>&1 || adduser -D -H -s /sbin/nologin -h /var/lib/pluto-workspace pluto-tool
 

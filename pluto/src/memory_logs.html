@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Memory logs · Pluto</title>
+  <style>
+    :root{color-scheme:dark;font:16px system-ui;background:#10141c;color:#edf0f7}
+    body{margin:0} header{border-bottom:1px solid #343d51} main,nav{max-width:1080px;margin:auto;padding:20px}
+    nav{display:flex;gap:24px} a{color:#a7bbff} h1{margin-top:0}
+    form{display:flex;gap:12px;flex-wrap:wrap;align-items:end}
+    label{display:grid;gap:6px} label.search{flex:1;min-width:220px}
+    button,input,select{font:inherit;padding:8px 12px;border:1px solid #47536d;border-radius:6px;background:#1a2130;color:inherit}
+    button,summary{cursor:pointer} button:disabled{opacity:.5;cursor:default}
+    details{background:#171d29;border:1px solid #343d51;border-radius:6px;margin:8px 0}
+    summary{padding:12px;overflow-wrap:anywhere} summary time{color:#acb6cc;margin-right:12px}
+    small{display:block;color:#acb6cc;margin:4px 0 0 16px}
+    .payload-label{margin:0;padding:12px 16px 6px;font-size:.95rem;font-weight:600}
+    .payload-details,.payload-actions{margin:8px 12px 12px}
+    pre{padding:16px;border-top:1px solid #343d51;margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+    footer{display:flex;gap:12px;margin:16px 0} #status{min-height:1.5em;color:#acb6cc}
+  </style>
+</head>
+<body>
+  <header><nav aria-label="Memory"><a href="/">Memory Explorer</a><a href="/logs" aria-current="page">Memory logs</a></nav></header>
+  <main>
+    <h1>Memory logs</h1>
+    <form id="filters">
+      <label>Events<select id="scope">
+        <option value="">All memory events</option>
+        <option value="stm">Short-term memory</option>
+        <option value="ltm">Long-term memory</option>
+        <option value="model_payloads">Model inputs and outputs</option>
+        <option value="failures">Failures and retries</option>
+      </select></label>
+      <label class="search">Search logs<input type="search" id="query" maxlength="256" placeholder="Chat ID, event, source reference, or payload text"></label>
+      <button type="submit">Search</button>
+      <button type="button" id="refresh">Refresh</button>
+      <button type="button" id="clearLogs">Clear memory logs</button>
+    </form>
+    <p id="status" role="status"></p>
+    <p id="clearStatus" role="status" hidden></p>
+    <section id="entries" aria-label="Log entries"></section>
+    <footer><button id="older" hidden>Load older events</button></footer>
+  </main>
+  <script>
+    const byId = id => document.getElementById(id);
+    const entries = byId("entries");
+    const status = byId("status");
+    const older = byId("older");
+    let offset = null;
+    let filters = new URLSearchParams();
+    let pending;
+
+    function parseBody(raw) {
+      if (typeof raw !== "string") return null;
+      try { return JSON.parse(raw); } catch { return null; }
+    }
+
+    function modelPayload(event, details) {
+      const decoded = parseBody(details.raw_body);
+      if (event.endsWith("_model_request_payload")) {
+        const input = details.body ?? decoded;
+        if (typeof input?.prompt === "string") return ["Prompt sent to model", input.prompt];
+        if (typeof input?.content === "string") return ["Text sent to tokenizer", input.content];
+        if (Array.isArray(input?.prompt)) return ["Token IDs sent to model", JSON.stringify(input.prompt)];
+      }
+      if (event.endsWith("_model_response_payload")) {
+        const output = details.response ?? decoded;
+        if (typeof output?.content === "string") return ["Model output", output.content];
+        if (Array.isArray(output?.tokens)) return ["Token IDs returned by tokenizer", JSON.stringify(output.tokens)];
+      }
+      return null;
+    }
+
+    function disclosure(label, contents) {
+      const section = document.createElement("details");
+      section.className = "payload-details";
+      const title = document.createElement("summary");
+      title.textContent = label;
+      const pre = document.createElement("pre");
+      pre.textContent = contents;
+      section.append(title, pre);
+      return section;
+    }
+
+    function display(entry) {
+      const row = document.createElement("details");
+      const summary = document.createElement("summary");
+      const time = document.createElement("time");
+      if (Number.isFinite(entry.unix_ms)) {
+        const timestamp = new Date(entry.unix_ms);
+        time.dateTime = timestamp.toISOString();
+        time.textContent = timestamp.toLocaleString();
+      }
+      const details = entry.details ?? {};
+      const label = document.createElement("small");
+      label.textContent = [entry.chat_id, entry.turn == null ? "" : `Turn ${entry.turn}`,
+        details.source_ref, details.phase, details.route, details.attempt == null ? "" : `Attempt ${details.attempt}`,
+        details.failure_kind, details.http_status == null ? "" : `HTTP ${details.http_status}`]
+        .filter(Boolean).join(" · ");
+      summary.append(time, entry.event, label);
+      row.append(summary);
+      row.addEventListener("toggle", () => {
+        if (!row.open || row.querySelector("pre")) return;
+        const {raw_body: rawBody, ...metadata} = details;
+        const decoded = modelPayload(entry.event, details);
+        if (typeof details.model_call_id === "string" && byId("query").value !== details.model_call_id) {
+          const actions = document.createElement("div");
+          actions.className = "payload-actions";
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = "Show events for this call";
+          button.addEventListener("click", () => {
+            byId("scope").value = "";
+            byId("query").value = details.model_call_id;
+            load(false);
+          });
+          actions.append(button);
+          row.append(actions);
+        }
+        if (decoded) {
+          const heading = document.createElement("h2");
+          heading.className = "payload-label";
+          heading.textContent = decoded[0];
+          const pre = document.createElement("pre");
+          pre.textContent = decoded[1];
+          row.append(heading, pre);
+        }
+        if (typeof rawBody === "string") {
+          const raw = disclosure("Raw HTTP body", rawBody);
+          raw.open = !decoded;
+          row.append(raw);
+        }
+        const eventDetails = disclosure("Event JSON", JSON.stringify({...entry, details: metadata}, null, 2));
+        eventDetails.open = !decoded && typeof rawBody !== "string";
+        row.append(eventDetails);
+      });
+      return row;
+    }
+
+    async function load(append) {
+      pending?.abort();
+      const request = new AbortController();
+      pending = request;
+      if (!append) {
+        filters = new URLSearchParams({scope: byId("scope").value, q: byId("query").value.trim()});
+        entries.replaceChildren();
+        older.hidden = true;
+      }
+      const params = new URLSearchParams(filters);
+      params.set("offset", append ? offset : 0);
+      status.textContent = "Reading VM logs…";
+      older.disabled = true;
+      try {
+        const response = await fetch(`/api/logs?${params}`, {signal: request.signal});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || response.statusText);
+        if (request.signal.aborted) return;
+        entries.append(...data.entries.map(display));
+        offset = data.next;
+        older.hidden = offset === null;
+        status.textContent = data.total
+          ? `Showing ${entries.children.length} of ${data.total} matching events`
+          : "No matching memory events in the VM’s current or rotated logs.";
+      } catch (error) {
+        if (!request.signal.aborted) status.textContent = error.message;
+      } finally {
+        if (!request.signal.aborted) older.disabled = false;
+      }
+    }
+
+    async function clearMemoryLogs() {
+      if (!window.confirm("Clear current and rotated STM and LTM logs? Saved memories and source history will stay available.")) return;
+      const button = byId("clearLogs");
+      const feedback = byId("clearStatus");
+      button.disabled = true;
+      feedback.hidden = true;
+      try {
+        const response = await fetch("/api/logs/clear", {method:"POST"});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || response.statusText);
+        await load(false);
+        feedback.textContent = "Memory logs cleared. New events will continue to appear.";
+      } catch (error) {
+        feedback.textContent = error.message;
+      } finally {
+        feedback.hidden = false;
+        button.disabled = false;
+      }
+    }
+
+    byId("filters").addEventListener("submit", event => {event.preventDefault(); load(false);});
+    byId("scope").addEventListener("change", () => load(false));
+    byId("refresh").addEventListener("click", () => load(false));
+    byId("clearLogs").addEventListener("click", clearMemoryLogs);
+    older.addEventListener("click", () => load(true));
+    load(false);
+  </script>
+</body>
+</html>

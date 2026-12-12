@@ -4,7 +4,7 @@ base:
 arch: aarch64
 vmType: vz
 cpus: 2
-memory: 512MiB
+memory: 2GiB
 disk: 4GiB
 plain: true
 mounts: []

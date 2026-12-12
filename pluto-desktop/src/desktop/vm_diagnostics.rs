@@ -11,7 +11,7 @@ use pluto::history::ChatHistory;
 use serde_json::Value;
 use tokio::runtime::Runtime;
 
-const MEMORY_EVENTS: &str = "memory_*";
+const MEMORY_EVENTS: &str = "memory";
 
 #[derive(Default)]
 pub(super) struct VmDiagnostics {
@@ -109,6 +109,23 @@ impl VmDiagnostics {
         self.current.poll();
         self.action.poll();
         let working = matches!(self.action, Lookup::Loading(_));
+        #[cfg(unix)]
+        if let DiagnosticsSource::Vm(instance) = &source {
+            if ui
+                .add_enabled(!working, egui::Button::new("Retry pending LTM source"))
+                .clicked()
+            {
+                let instance = instance.clone();
+                let chat_id = chat_id.to_owned();
+                self.action.start(runtime, ui.ctx(), async move {
+                    match super::vm_client::query_vm_api(instance, Request::CaptureLtmPayload { chat_id }).await? {
+                        Response::Complete => Ok(Some("LTM retry requested. Refresh to see the next source’s request and response.".into())),
+                        _ => bail!("The VM did not confirm LTM payload capture"),
+                    }
+                });
+            }
+            ui.weak("LTM model calls are recorded in the VM’s rotating memory log.");
+        }
         if matches!(self.current, Lookup::Idle) {
             self.current.start(
                 runtime,
@@ -308,26 +325,32 @@ impl VmDiagnostics {
                 }
             }
         }
+        let ltm_linked = |entry: &Value| {
+            let Some(source_ref) = entry["details"]["source_ref"].as_str() else {
+                return false;
+            };
+            source_ref.ends_with(&format!(":message:{}", *selected))
+        };
         egui::ScrollArea::vertical().show(ui, |ui| {
             if !self.all_messages {
                 if let Some((_, text)) = history.messages().get(*selected) {
                     ui.add(egui::Label::new(text).wrap());
                 }
-                if turns.is_empty() {
+                if turns.is_empty() && !snapshot.entries.iter().any(ltm_linked) {
                     ui.weak("No linked events for this message in this log. Use All messages to see unlinked events.");
                     return;
                 }
             }
             let mut visible = 0;
             for (index, entry) in snapshot.entries.iter().enumerate() {
-                if (!self.all_messages && !turns.contains(&(&entry["process"], &entry["turn"])))
+                if (!self.all_messages && !turns.contains(&(&entry["process"], &entry["turn"])) && !ltm_linked(entry))
                     || self
                         .event_filter
                         .as_deref()
                         .is_some_and(|event| {
                             let actual = entry["event"].as_str().unwrap_or_default();
                             if event == MEMORY_EVENTS {
-                                !actual.starts_with("memory_")
+                                !pluto::diagnostics::is_memory_event(actual)
                             } else {
                                 actual != event
                             }
@@ -341,6 +364,8 @@ impl VmDiagnostics {
                         "Input payload · prompt, messages, and tools".into()
                     }
                     Some("model_response_payload") => "Model output · reply and tool calls".into(),
+                    Some("ltm_model_request_payload") => "LTM input payload · prompt and source chunk".into(),
+                    Some("ltm_model_response_payload") => "LTM model output · raw response".into(),
                     event => event.unwrap_or("event").replace('_', " "),
                 };
                 let details = &entry["details"];

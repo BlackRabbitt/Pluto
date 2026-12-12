@@ -24,6 +24,9 @@ pub enum Request {
         chat_id: String,
         enabled: bool,
     },
+    CaptureLtmPayload {
+        chat_id: String,
+    },
     OpenChat {
         chat_id: String,
     },
@@ -48,6 +51,7 @@ pub enum Request {
         previous: Box<VmSettings>,
         settings: Box<VmSettings>,
     },
+    ClearLongTermMemory,
     ListModels {
         mode: ModelMode,
         profile: ModelProfile,
@@ -184,6 +188,9 @@ pub enum Response {
         models: ModelSettings,
     },
     VmSettings {
+        settings: Box<VmSettings>,
+    },
+    LongTermMemoryCleared {
         settings: Box<VmSettings>,
     },
     SkillsAndMcpTools {

@@ -1,8 +1,8 @@
 # Pluto architecture
 
-[Sandbox](#sandbox) · [Memory harness](#memory-harness) · [Complete system](#system-diagram)
+[Sandbox](#sandbox) · [Memory harness](#memory-harness) · [LTM design and implementation](ltm-design.md) · [Complete system](#system-diagram)
 
-Pluto Desktop supports standalone execution on the Mac and isolated execution in a Linux VM. The diagrams below show the current VM design, including the optional shared short-term memory harness.
+Pluto Desktop supports standalone execution on the Mac and isolated execution in a Linux VM. The diagrams below show the current VM design, including optional STM and persistent LTM for VM mode.
 
 ## Sandbox
 
@@ -44,12 +44,12 @@ The VM template uses **plain mode**, an empty host-mount list, disabled host-loo
 
 | Resource | Current configuration |
 | --- | --- |
-| **Runtime VM** | Alpine 3.24, ARM64, VZ, **2 vCPUs**, **512 MiB configured RAM**, and a **4 GiB sparse disk** by default. |
+| **Runtime VM** | Alpine 3.24, ARM64, VZ, **2 vCPUs**, **2 GiB configured RAM**, and a **4 GiB sparse disk** by default. |
 | **Build VM** | A separate Lima builder produces the Linux ARM64 executable. Pluto's CLI creates a new builder with **3 GiB RAM and an 8 GiB disk**. |
-| **STM inference** | **LFM2.5-350M QAD Q4_0**, ~219 MB on guest disk, served by `llama.cpp` on CPU at **`127.0.0.1:18092`**. One inference thread, one batch thread, one slot, **4,096 tokens** of context, and prompt caching disabled. |
+| **STM and LTM inference** | **LFM2.5-1.2B-Instruct QAD Q4_0**, ~696 MB on guest disk, served by `llama.cpp` on CPU at **`127.0.0.1:18092`**. One inference thread, one batch thread, one slot, **4,096 tokens** of context, and prompt caching disabled. |
 | **Main model** | Runs at the configured endpoint. Its compute and memory depend on where that endpoint runs. |
 
-In the earlier Python replay, the 350M model peaked at **377 MiB guest memory used** and a **1.32 s median update** under the 512 MiB VM configuration. That run used one paced synthetic conversation. A later live Lima smoke test verified shared STM with the Rust service, the real summarizer, and a fixture main-model endpoint. [Build command](../pluto/vm/vm) · [Benchmark](../experiments/pluto-memory/README.md#results)
+The 1.2B model requires at least **2 GiB configured VM RAM**. The earlier 350M benchmark does not predict the larger model's RAM use or latency; measure the new model on representative VMs before lowering this minimum. [Build command](../pluto/vm/vm) · [Benchmark](../experiments/pluto-memory/README.md#results)
 
 ## Memory harness
 
@@ -101,7 +101,7 @@ The worker processes up to three saved messages per batch. It allows **1,638 inp
 
 ### Lifecycle and diagnostics
 
-STM is off by default. Enabling it provisions the guest runtime and downloads and verifies the model when needed. A service or VM restart clears the shared summary and bookmark map. The model weights and raw transcripts remain on disk. Long-term memory remains deferred. [Rust worker](../pluto/src/vm_memory.rs) · [Setup and diagnostics](../pluto/vm/README.md#short-term-memory)
+STM and LTM are off by default. Enabling either provisions the guest-local model runtime when needed. A service or VM restart clears the STM summary and bookmarks; LTM facts and bookmarks persist in SQLite. LTM can be cleared from VM settings without reindexing old transcripts. See the [LTM design and implementation](ltm-design.md). [STM worker](../pluto/src/vm_memory.rs) · [LTM store and worker](../pluto/src/vm_ltm.rs) · [Setup and diagnostics](../pluto/vm/README.md#short-term-memory)
 
 The VM diagnostics view shows the live summary, server status, and bookmark map. It also distinguishes a published summary from a summary actually included in a chat request. The earlier CPU replay and later live guest smoke test establish performance and cross-chat injection on their fixtures. Live reviews have also shown a bookmark advancing despite a missed correction. [Memory diagnostics](../pluto/vm/README.md#memory-diagnostics) · [CPU replay](../experiments/pluto-memory/README.md#results)
 

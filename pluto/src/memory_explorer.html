@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pluto · Memory Explorer</title>
+  <style>
+    :root{color-scheme:dark;--bg:#081710;--panel:#10251c;--panel2:#142d22;--line:#294638;--text:#e5f1e9;--muted:#9bb2a2;--mint:#83dfb0;--gold:#efd28b;--blue:#8ebeff;--rose:#e7a5a5}
+    *{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 38% 0%,#163928 0,var(--bg) 58%);color:var(--text);font:15px/1.5 ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+    header{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:20px 28px;border-bottom:1px solid var(--line);background:#091912dd;position:sticky;top:0;z-index:2;backdrop-filter:blur(12px)}
+    h1{font-size:20px;line-height:1.2;margin:0;font-weight:650;letter-spacing:.01em}.brand{display:flex;align-items:center;gap:12px}.mark{width:34px;height:34px;border:1px solid #68b58b;border-radius:50%;display:grid;place-items:center;color:var(--mint);font-size:19px}.subtitle,.muted{color:var(--muted);font-size:13px}.live{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:12px}.dot{width:8px;height:8px;border-radius:50%;background:var(--mint);box-shadow:0 0 10px #83dfb088}.dot.wait{background:var(--gold)}
+    main{max-width:1440px;margin:0 auto;padding:24px;display:grid;grid-template-columns:minmax(440px,1.08fr) minmax(400px,.92fr);gap:20px}.panel{background:linear-gradient(145deg,#12271e,#0c1e16);border:1px solid var(--line);border-radius:16px;box-shadow:0 16px 50px #0002;min-width:0}.panel-head{padding:18px 20px 12px;display:flex;align-items:start;justify-content:space-between;gap:12px}.panel-head h2{margin:0;font-size:16px;font-weight:620}.panel-body{padding:0 20px 20px}.stats{display:flex;gap:8px;flex-wrap:wrap}.stat{background:#1b382a;border:1px solid #2e5741;color:#cde7d6;border-radius:999px;padding:5px 10px;font-size:12px}
+    .chart-wrap{display:grid;place-items:center;min-height:500px;position:relative;overflow:hidden}.chart{width:min(100%,590px);height:auto;overflow:visible}.chart .ring{cursor:pointer;stroke:#0b1c13;stroke-width:1.3;transition:filter .15s,opacity .15s}.chart .ring:hover{filter:brightness(1.35);stroke:#f2ffe9;stroke-width:2}.chart .ring.selected{stroke:#fff4c7;stroke-width:2.5;filter:brightness(1.18)}.chart .source-ring{fill:none;stroke:#6c8c79;stroke-dasharray:3 7;stroke-width:1}.chart text{pointer-events:none;fill:#dcece1;font-size:10px;text-anchor:middle}.chart .depth-label{font-size:9px;font-weight:750;fill:#f4f8e9;paint-order:stroke;stroke:#0b1c13;stroke-width:3px;stroke-linejoin:round}.chart .center{fill:#11291e;stroke:#57836a;stroke-width:1.5}.chart .center-title{font-size:16px;font-weight:700;fill:var(--mint)}.chart .center-count{font-size:11px;fill:var(--muted)}.legend{display:flex;justify-content:center;gap:16px;flex-wrap:wrap;margin-top:-3px;padding-bottom:19px;color:var(--muted);font-size:12px}.legend span{display:inline-flex;align-items:center;gap:6px}.swatch{width:9px;height:9px;border-radius:50%}
+    .right{display:flex;flex-direction:column;gap:20px;min-width:0}.search{display:flex;gap:8px}.search input{min-width:0;flex:1;background:#091a12;border:1px solid #355441;border-radius:9px;color:var(--text);padding:10px 12px;font:inherit;outline:none}.search input:focus{border-color:var(--mint);box-shadow:0 0 0 3px #83dfb022}button{border:1px solid #528065;border-radius:9px;background:#1a3b2a;color:#e5f1e9;padding:9px 13px;font:inherit;cursor:pointer}button:hover{background:#24513a}button.secondary{padding:5px 9px;font-size:12px;color:#c8dfd0;background:#11251b}button.link{border:0;background:none;color:var(--mint);padding:0;text-align:left;text-decoration:underline;text-underline-offset:3px}.results{display:grid;gap:10px;max-height:300px;overflow:auto;padding-right:3px}.result,.fact{border:1px solid #2b4938;background:#0d2017;border-radius:11px;padding:12px}.result p,.fact p{margin:5px 0 0}.result-head{display:flex;align-items:center;justify-content:space-between;gap:10px}.tag{border:1px solid #43644e;border-radius:999px;padding:2px 8px;color:#b6d2c0;font-size:11px;white-space:nowrap}.empty{color:var(--muted);padding:12px 0}.details{max-height:48vh;overflow:auto;padding-right:3px}.path{color:var(--gold);font-size:12px;margin:0 0 10px}.fact-list{display:grid;gap:9px}.fact p{margin:0}.fact-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;color:var(--muted);font-size:11px}.source-box{margin-top:12px;padding:12px;border:1px solid #395544;border-radius:10px;background:#091a12;white-space:pre-wrap;overflow-wrap:anywhere;max-height:45vh;overflow:auto;font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace}.small{font-size:12px;color:var(--muted)}
+    @media(max-width:980px){main{grid-template-columns:1fr;padding:14px}.chart-wrap{min-height:390px}.right{display:grid;grid-template-columns:1fr}.details{max-height:none}header{padding:15px 17px}}
+    .ltm-activity{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 12px;color:var(--muted);font-size:13px}.ltm-activity strong{color:var(--text);font-weight:600}.ltm-activity progress{max-width:100%;width:120px;height:7px;accent-color:var(--mint)}.ltm-activity .dot[data-active=true]{animation:ltm-pulse 1.6s ease-in-out infinite}.ltm-activity .dot[data-active=false]{background:var(--muted);box-shadow:none}@keyframes ltm-pulse{50%{opacity:.35}}@media(prefers-reduced-motion:reduce){.ltm-activity .dot{animation:none!important}}
+    .clock-topics{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}.clock-topics [aria-pressed=true]{border-color:var(--mint)}.chart .topic-label{font-size:14px}.chart .archive{stroke:#587264;fill:none;stroke-width:22}.chart .archive:hover,.chart .archive:focus{stroke:#83dfb0}.chart .center-label{font-size:15px}
+    .fact-evidence{margin:12px 0}.fact-evidence h3{margin:0}.fact-evidence blockquote{margin:8px 0 4px;padding-left:10px;border-left:2px solid #355441;white-space:pre-wrap;overflow-wrap:anywhere}
+    @media(max-width:540px){main{padding:10px}.chart-wrap{min-height:320px}.panel-head{padding:14px 14px 10px}.panel-body{padding:0 14px 14px}.legend{gap:9px}.live .live-label{display:none}}
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand"><div class="mark" aria-hidden="true">◉</div><div><h1>Memory Explorer</h1><div class="subtitle">Pluto’s long-term memory clock</div></div></div>
+    <div class="live"><a href="/logs" style="color:inherit">Memory logs</a><span class="dot wait" id="liveDot"></span><span id="liveText">Connecting to VM…</span><span class="live-label">· refreshes every 3 seconds</span></div>
+  </header>
+  <main>
+    <section class="panel">
+      <div class="panel-head"><div><h2>Memory clock</h2><div class="small" id="depthSummary">Related topics sit around the clock. Each topic gets deeper as its memory develops.</div></div><div class="stats"><span class="stat" id="factTotal">0 durable facts</span><span class="stat" id="sourceTotal">0 raw sources</span><button type="button" class="secondary" id="sourceBrowse">Browse source archive</button></div></div>
+      <div class="panel-body">
+        <div class="ltm-activity"><span class="dot" id="ltmDot" data-active="false" aria-hidden="true"></span><strong>LTM</strong><span id="ltmStatus" role="status">Checking status…</span><progress id="ltmProgress" aria-label="Source chunks in the current batch" hidden></progress></div>
+        <div class="chart-wrap"><svg id="chart" class="chart" viewBox="0 0 640 640" role="img" aria-label="Concentric diagram of memory layers"></svg></div>
+        <div class="legend"><span>Outer ring · complete source archive</span><span>Inward · topic history and lasting memory</span></div><div class="clock-topics" id="clockTopics" aria-label="Memory topics"></div>
+      </div>
+    </section>
+    <div class="right">
+      <section class="panel"><div class="panel-head"><div><h2>Search memory</h2><div class="small">Search extracted facts and saved source records.</div></div></div><div class="panel-body">
+        <form class="search" id="searchForm"><input id="query" type="search" placeholder="Try a topic, decision, event, or phrase" autocomplete="off"><button type="submit">Search</button></form><div class="results" id="searchResults" aria-live="polite"><div class="empty">Enter a query to search the memory archive.</div></div>
+      </div></section>
+      <section class="panel"><div class="panel-head"><div><h2 id="detailTitle">Explore a branch</h2><div class="small" id="detailHint">Choose a circle segment or search result.</div></div></div><div class="panel-body"><div class="details" id="details"><div class="empty">The diagram represents a flexible hierarchy. Each source link can open its original saved message or tool result.</div></div></div></section>
+    </div>
+  </main>
+<script>
+let treeData=null, selectedTopic=null, detailRequest=0;
+const $=id=>document.getElementById(id);
+function safeText(value){return value==null?"":String(value)}
+function utcLabel(value){if(!value)return "time unknown";const parsed=new Date(value);return Number.isNaN(parsed.getTime())?safeText(value):parsed.toISOString().replace("T"," ").replace(".000Z","Z")}
+async function api(url){const response=await fetch(url,{cache:"no-store"});const data=await response.json();if(!response.ok)throw Error(data.error||response.statusText);return data}
+function polar(radius,angle){return [320+radius*Math.cos(angle-Math.PI/2),320+radius*Math.sin(angle-Math.PI/2)]}
+function arcPath(inner,outer,start,end){const [x1,y1]=polar(outer,start),[x2,y2]=polar(outer,end),[x3,y3]=polar(inner,end),[x4,y4]=polar(inner,start),large=end-start>Math.PI?1:0;return `M${x1},${y1} A${outer},${outer} 0 ${large} 1 ${x2},${y2} L${x3},${y3} A${inner},${inner} 0 ${large} 0 ${x4},${y4} Z`}
+function clusterColor(key){
+  let hash=0;
+  for(const char of key)hash=(Math.imul(hash,31)+char.codePointAt(0))|0;
+  return `hsl(${(hash>>>0)%360} 45% 54%)`;
+}
+function orderTopics(topics,connections){
+  const words = topic => new Set((topic.key+" "+topic.label.toLowerCase()).match(/[\p{L}\p{N}]+/gu)||[]);
+  const remaining = topics.map(topic=>({topic,words:words(topic)}))
+    .sort((a,b)=>a.topic.label.localeCompare(b.topic.label));
+  const ordered=[];
+  while(remaining.length){
+    const previous=ordered.at(-1);
+    let next=0,best=0;
+    for(let i=0;previous&&i<remaining.length;i++){
+      const left=previous.topic.key,right=remaining[i].topic.key;
+      const connected=connections.some(connection=>
+        (connection.older_key===left&&connection.newer_key===right)
+        ||(connection.older_key===right&&connection.newer_key===left));
+      const overlap=[...previous.words].filter(word=>remaining[i].words.has(word)).length+(connected?100:0);
+      if(overlap>best){next=i;best=overlap}
+    }
+    ordered.push(remaining.splice(next,1)[0]);
+  }
+  return ordered.map(item=>item.topic);
+}
+function svgItem(type,properties,text){
+  const node=document.createElementNS("http://www.w3.org/2000/svg",type);
+  for(const [key,value] of Object.entries(properties))node.setAttribute(key,value);
+  if(text!==undefined)node.textContent=text;
+  return node;
+}
+function clockAction(node,label,action){
+  node.setAttribute("role","button");
+  node.setAttribute("tabindex","0");
+  node.setAttribute("aria-label",label);
+  node.append(svgItem("title",{},label));
+  node.addEventListener("click",action);
+  node.addEventListener("keydown",event=>{
+    if(event.key==="Enter"||event.key===" "){event.preventDefault();action()}
+  });
+}
+function renderTree(){
+  if(!treeData)return;
+  const connections=treeData.connections||[];
+  const svg=$("chart"), topics=orderTopics(treeData.topics||[],connections), buttons=$("clockTopics");
+  const positions=new Map();
+  svg.replaceChildren();
+  buttons.replaceChildren();
+  const archive=svgItem("circle",{cx:320,cy:320,r:286,class:"archive"});
+  clockAction(archive,`Browse complete archive, ${treeData.source_count} records`,()=>loadSources());
+  svg.append(archive);
+  const sector=2*Math.PI/Math.max(1,topics.length);
+  topics.forEach((topic,index)=>{
+    const start=index*sector+Math.min(.022,sector*.16);
+    const end=(index+1)*sector-Math.min(.022,sector*.16);
+    const color=clusterColor(topic.key);
+    const sectorGroup=svgItem("g",{"data-topic":topic.key});
+    const depth=Math.min(8,topic.detail_depth);
+    const currentInner=topic.stage==="outcome"||topic.stage==="standing"?68:topic.stage==="progress"?112:159;
+    positions.set(topic.key,{angle:(start+end)/2,radius:currentInner});
+    const historyInner=topic.versions>1?218:240;
+    const band=(inner,outer,opacity,extra="")=>sectorGroup.append(svgItem("path",{
+      d:arcPath(inner,outer,start,end),fill:color,opacity,
+      class:`ring ${extra} ${selectedTopic===topic.key?"selected":""}`
+    }));
+    band(275,297,.85,"topic-source");
+    if(topic.versions>1&&!topic.condensed){
+      const layers=Math.min(3,topic.versions-1), step=(264-historyInner)/layers;
+      for(let layer=0;layer<layers;layer++){
+        const inner=historyInner+layer*step;
+        band(inner,inner+step-2,.32+layer*.08);
+      }
+    }
+    if(depth){
+      const size=(historyInner-currentInner-30)/depth;
+      for(let layer=0;layer<depth;layer++){
+        const inner=currentInner+28+layer*size;
+        band(inner,inner+size-2,.35+layer*.05);
+      }
+    }
+    band(currentInner,currentInner+24,.95);
+    clockAction(sectorGroup,`${topic.label}, ${topic.stage}, ${topic.versions} versions, ${topic.source_count} linked sources`,()=>loadTopic(topic.key));
+    svg.append(sectorGroup);
+    if(topics.length<=12){
+      const [x,y]=polar(246,(start+end)/2);
+      svg.append(svgItem("text",{x,y,class:"topic-label"},topic.label.length>20?topic.label.slice(0,18)+"…":topic.label));
+    }
+    const button=el("button","secondary",topic.label);
+    button.type="button";
+    button.setAttribute("aria-pressed",String(selectedTopic===topic.key));
+    button.addEventListener("click",()=>loadTopic(topic.key));
+    buttons.append(button);
+  });
+  for(const connection of connections){
+    const left=positions.get(connection.older_key), right=positions.get(connection.newer_key);
+    if(left&&right){
+      const difference=Math.atan2(Math.sin(right.angle-left.angle),Math.cos(right.angle-left.angle));
+      const angle=left.angle+difference/2;
+      const radius=Math.max(16,Math.min(left.radius,right.radius)-27);
+      const width=Math.max(.12,Math.min(.24,sector*.32));
+      const path=svgItem("path",{
+        d:arcPath(radius,radius+15,angle-width,angle+width),fill:"#e8bf79",
+        class:`ring ${selectedTopic===connection.key?"selected":""}`
+      });
+      clockAction(path,`Deeper connection: ${connection.content}`,()=>loadTopic(connection.key));
+      svg.append(path);
+      positions.set(connection.key,{angle,radius});
+    }
+    const label=topics.find(topic=>topic.key===connection.newer_key)?.label;
+    const button=el("button","secondary",label?`Connection · ${label}`:"Deeper connection");
+    button.type="button";
+    button.setAttribute("aria-label",`Deeper connection: ${connection.content}`);
+    button.setAttribute("aria-pressed",String(selectedTopic===connection.key));
+    button.addEventListener("click",()=>loadTopic(connection.key));
+    buttons.append(button);
+  }
+  svg.append(svgItem("text",{x:320,y:325,class:"center-label"},topics.length?"Lasting memory":"No verified memories yet"));
+  $("factTotal").textContent=`${topics.length} topics`;
+  $("sourceTotal").textContent=`${treeData.source_count} raw sources`;
+  const changed=treeData.updated_at_ms?new Date(treeData.updated_at_ms).toISOString().replace("T"," ").replace(".000Z","Z"):"waiting for first memory";
+  $("liveDot").classList.remove("wait");
+  $("liveText").textContent=`Live · updated ${changed} UTC`;
+}
+async function loadTopic(key,offset=0){
+  const request=++detailRequest;
+  selectedTopic=key;
+  renderTree();
+  const topic=treeData?.topics.find(item=>item.key===key);
+  const connection=treeData?.connections?.find(item=>item.key===key);
+  const box=$("details");
+  $("detailTitle").textContent=topic?.label||(connection?"Deeper connection":key);
+  $("detailHint").textContent=topic?`${topic.versions} versions · ${topic.source_count} linked sources`:connection?`Ring ${connection.depth+1} · supported by two earlier memories`:"Topic history";
+  if(!offset)box.replaceChildren(el("p","empty","Loading topic history…"));
+  try{
+    const page=await api(`/api/topic?key=${encodeURIComponent(key)}&offset=${offset}`);
+    if(request!==detailRequest)return;
+    if(!offset)box.replaceChildren();
+    for(const fact of page.versions){
+      const heading=el("h3","small",fact.consolidation_depth?"Connected memory":fact.current?`Current · ${fact.stage}`:`Earlier · ${fact.stage}`);
+      box.append(heading,factCard(fact));
+    }
+    for(const [index,parent] of (page.parents||[]).entries()){
+      box.append(el("h3","small",index===0?"Earlier memory":"Later memory"),factCard(parent));
+    }
+    if(!page.versions.length)box.append(el("p","empty","No versions found."));
+    if(page.next_offset!==null){
+      const more=el("button","secondary","Load earlier versions");
+      more.type="button";
+      more.addEventListener("click",()=>{more.remove();loadTopic(key,page.next_offset)});
+      box.append(more);
+    }
+  }catch(error){if(request===detailRequest)$("detailHint").textContent=error.message}
+}
+function el(tag,cls,text){const item=document.createElement(tag);if(cls)item.className=cls;if(text!==undefined)item.textContent=text;return item}
+function factEvidence(evidence) {
+  const section = el("section", "fact-evidence");
+  section.append(el("h3", "small", "Source evidence"));
+  for (const [index, item] of evidence.entries()) {
+    const quote = el("blockquote", "", item.quote);
+    const open = el("button", "link", `Open source ${index + 1}`);
+    open.type = "button";
+    open.title = item.source_ref;
+    open.addEventListener("click", () => loadSource(item.source_ref, 0));
+    section.append(quote, open);
+  }
+  return section;
+}
+function factCard(fact){const card=el("article","fact");const text=el("p","",fact.content);card.append(text);if(fact.evidence?.length)card.append(factEvidence(fact.evidence));if(fact.hidden_layers?.length){const sections=fact.hidden_layers.slice().sort((a,b)=>b.hidden_level-a.hidden_level);for(const section of sections){const line=el("div","small",`${section.legacy_path?"Legacy":`H${section.hidden_level} · ${section.section_id} · parent ${section.parent_section_id||"durable"}`} · ${section.semantic_type}: ${section.content}`);line.style.marginTop="6px";card.append(line)}}const meta=el("div","fact-meta");meta.append(el("span","tag",`${fact.stage||"legacy"} · ${fact.category} · ${fact.hidden_layers?.length||0} hidden sections`));meta.append(el("span","small",utcLabel(fact.observed_at_utc)));if(fact.source_ref&&!fact.evidence?.length){const open=el("button","link","Open raw source");open.type="button";open.addEventListener("click",()=>loadSource(fact.source_ref,0));meta.append(open)}card.append(meta);return card}
+function sourceCard(source){const card=el("article","result");const head=el("div","result-head");head.append(el("span","tag",`${source.source_kind}${source.tool_status?" · "+source.tool_status:""}`));const open=el("button","link","Open source");open.type="button";open.addEventListener("click",()=>loadSource(source.source_ref,0));head.append(open);card.append(head);card.append(el("p","",source.preview||source.source_ref));card.append(el("div","small",`${utcLabel(source.observed_at_utc)} · ${source.role||source.tool_name||""} · ${source.source_ref}`));return card}
+function renderNode(data,id){$("detailTitle").textContent=data.path.length?data.path[data.path.length-1]:`Node ${id}`;$("detailHint").textContent=`${data.facts.length} durable facts · filter this fact cluster or open its raw-source references.`;const box=$("details");box.replaceChildren();box.append(el("p","path",data.path.join(" → ")));const form=el("form","search");const input=el("input");input.type="search";input.maxLength=256;input.placeholder="Filter this cluster";input.setAttribute("aria-label","Filter facts in this cluster");const submit=el("button","","Filter");submit.type="submit";form.append(input,submit);form.addEventListener("submit",async event=>{event.preventDefault();const query=input.value.trim();try{const filtered=await api(`/api/node?id=${encodeURIComponent(id)}&q=${encodeURIComponent(query)}`);renderNode(filtered,id);$("details").querySelector("input").value=query}catch(error){$("detailHint").textContent=error.message}});box.append(form);if(!data.facts.length)box.append(el("div","empty","No active durable facts match this cluster query."));for(const fact of data.facts)box.append(factCard(fact))}
+async function selectNode(id){selectedTopic=null;detailRequest++;renderTree();$("detailTitle").textContent="Loading branch…";try{const data=await api(`/api/node?id=${encodeURIComponent(id)}`);renderNode(data,id)}catch(error){$("detailTitle").textContent="Could not open branch";$("detailHint").textContent=error.message}}
+async function loadSource(reference,offset){selectedTopic=null;detailRequest++;renderTree();$("detailTitle").textContent="Source record";$("detailHint").textContent=reference;const box=$("details");box.replaceChildren(el("div","empty","Loading saved source…"));try{const data=await api(`/api/source?ref=${encodeURIComponent(reference)}&offset=${offset}`);box.replaceChildren();box.append(el("p","path",`${data.source_kind} · ${data.chat_id} · message ${data.message_seq}${data.tool_status?" · "+data.tool_status:""}`));box.append(el("div","small",`${utcLabel(data.observed_at_utc)} · UTC`));if(data.tool_name)box.append(el("div","small",`${data.tool_name} ${data.tool_action||""} · call ${data.tool_call_id||""}`));const content=el("pre","source-box",data.content||"(empty source)");box.append(content);if(data.tool_args_json)box.append(el("pre","source-box",`Tool arguments\n${data.tool_args_json}`));box.append(el("div","small",`${data.total_chars.toLocaleString()} characters · ${data.source_ref}`));if(data.next_offset!==null){const more=el("button","secondary","Load next 4,000 characters");more.type="button";more.addEventListener("click",()=>loadSource(reference,data.next_offset));box.append(more)}}catch(error){box.replaceChildren(el("div","empty",error.message))}}
+async function loadSources(offset=0){selectedTopic=null;detailRequest++;renderTree();$("detailTitle").textContent="Complete source archive";$("detailHint").textContent="Saved messages and tool results, ordered newest first.";const results=$("searchResults");results.replaceChildren(el("div","empty","Loading source records…"));try{const page=await api(`/api/sources?offset=${offset}`);results.replaceChildren(el("div","small",`${page.total.toLocaleString()} source records · showing ${page.offset+1}–${page.offset+page.sources.length}`));for(const source of page.sources)results.append(sourceCard(source));if(page.next_offset!==null){const more=el("button","secondary","Load next 30 source records");more.type="button";more.addEventListener("click",()=>loadSources(page.next_offset));results.append(more)}if(!page.sources.length)results.append(el("div","empty","No source records have been indexed yet."))}catch(error){results.replaceChildren(el("div","empty",error.message))}}
+$("searchForm").addEventListener("submit",async event=>{event.preventDefault();const query=$("query").value.trim();const results=$("searchResults");if(!query)return;results.replaceChildren(el("div","empty","Searching facts and source records…"));try{const data=await api(`/api/search?q=${encodeURIComponent(query)}`);results.replaceChildren();if(!data.facts.length&&!data.sources.length)results.append(el("div","empty","No matching facts or source records."));for(const fact of data.facts)results.append(factCard(fact));for(const source of data.sources)results.append(sourceCard(source))}catch(error){results.replaceChildren(el("div","empty",error.message))}});
+$("sourceBrowse").addEventListener("click",()=>loadSources());
+async function refreshLtmProgress(){
+  const indicator=$("ltmDot"), text=$("ltmStatus"), progress=$("ltmProgress");
+  try{
+    const status=await api("/api/ltm-progress");
+    const processing=status.state==="processing";
+    indicator.dataset.active=String(["preparing","waiting_for_model","processing","saving","consolidating"].includes(status.state));
+    progress.hidden=!processing||status.total===0;
+    if(!progress.hidden){
+      progress.max=status.total;
+      progress.value=status.completed;
+    }
+    const labels={
+      disabled:"Disabled", idle:"Idle", preparing:"Preparing sources", waiting_for_model:"Waiting for the local model",
+      processing:"Processing",
+      saving:"Saving batch", consolidating:"Connecting related memories", retry_scheduled:"Retry scheduled",
+    };
+    let label=labels[status.state]||"Status unavailable";
+    if(status.chats){
+      const {processed,remaining}=status.chats;
+      label+=` · Saved chats · ${processed} of ${processed+remaining} processed · ${remaining} left`;
+    }
+    if(status.work){
+      const {messages_processed,messages_total,batches_remaining,batch_messages,eta_seconds}=status.work;
+      label+=` · Current chat · ${messages_processed} of ${messages_total} messages processed · ${batches_remaining} ${batches_remaining===1?"batch":"batches"} left`;
+      label+=` · Current batch · ${batch_messages} ${batch_messages===1?"message":"messages"}`;
+      if(processing){
+        label+=` · ${status.completed} of ${status.total} source chunks checked`;
+      }
+      if(eta_seconds==null){
+        label+=" · Estimating time";
+      }else if(eta_seconds<60){
+        label+=" · ETA under 1 min";
+      }else{
+        const minutes=Math.ceil(eta_seconds/60);
+        const hours=Math.floor(minutes/60);
+        const time=hours ? `${hours} hr ${minutes%60} min` : `${minutes} min`;
+        label+=` · ETA ~${time}`;
+      }
+    }
+    if(text.textContent!==label)text.textContent=label;
+  }catch{
+    indicator.dataset.active="false";
+    progress.hidden=true;
+    if(text.textContent!=="Status unavailable")text.textContent="Status unavailable";
+  }
+}
+async function refresh(){
+  try{
+    const previous=treeData?.updated_at_ms;
+    const updated=await api("/api/tree");
+    if(treeData&&previous===updated.updated_at_ms&&JSON.stringify(treeData.topics)===JSON.stringify(updated.topics)&&JSON.stringify(treeData.connections)===JSON.stringify(updated.connections))return;
+    treeData=updated;
+    renderTree();
+    if(selectedTopic!==null&&previous!==treeData.updated_at_ms)loadTopic(selectedTopic);
+  }catch(error){$("liveDot").classList.add("wait");$("liveText").textContent=`Waiting for VM · ${error.message}`}
+}
+refresh();refreshLtmProgress();setInterval(()=>{refresh();refreshLtmProgress()},3000);
+</script>
+</body>
+</html>

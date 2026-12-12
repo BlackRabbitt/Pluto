@@ -28,6 +28,7 @@ pub(super) struct VmSettingsForm {
     skill_path: String,
     import_from_mac: bool,
     mcp: McpEditor,
+    clear_ltm_confirm: bool,
 }
 
 impl VmSettingsForm {
@@ -41,6 +42,7 @@ impl VmSettingsForm {
             skill_path: String::new(),
             import_from_mac: false,
             mcp: McpEditor::default(),
+            clear_ltm_confirm: false,
         }
     }
 
@@ -89,13 +91,48 @@ impl VmSettingsForm {
         if self.draft != self.saved {
             ui.weak("Unsaved changes");
         }
-        self.page.tabs(ui);
+        self.page.tabs(ui, true);
         match self.page {
             SettingsPage::Model => {
                 self.model_ui(ui, runtime, instance);
+            }
+            SettingsPage::Memory => {
+                ui.heading("Memory");
+                ui.label(
+                    "Memory settings apply to this VM. Short-term memory summarizes saved chat activity; long-term memory extracts searchable facts across saved chats.",
+                );
                 if let Some(enabled) = &mut self.draft.short_term_memory {
                     ui.checkbox(enabled, "Short-term memory")
                         .on_hover_text("Summarize saved VM chat events in the background using the local memory model.");
+                } else {
+                    ui.weak("Update the Pluto VM service to enable short-term memory settings.");
+                }
+                if let Some(enabled) = &mut self.draft.long_term_memory {
+                    ui.checkbox(enabled, "Long-term memory")
+                        .on_hover_text("Extract and retrieve durable facts across saved chats in this VM using the guest-local memory model.");
+                } else {
+                    ui.weak("Update the Pluto VM service to enable long-term memory settings.");
+                }
+                if self.draft.long_term_memory.is_some() {
+                    ui.separator();
+                    if self.draft != self.saved {
+                        self.clear_ltm_confirm = false;
+                        ui.add_enabled(false, egui::Button::new("Clear long-term memory…"))
+                            .on_hover_text("Save or reload settings before clearing memory.");
+                    } else if self.clear_ltm_confirm {
+                        ui.colored_label(egui::Color32::YELLOW, "This removes saved facts. Existing chats will not be reindexed unless new messages are added.");
+                        ui.horizontal(|ui| {
+                            if ui.button("Confirm clear memory").clicked() {
+                                self.clear_ltm_confirm = false;
+                                request = Some(Request::ClearLongTermMemory);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.clear_ltm_confirm = false;
+                            }
+                        });
+                    } else if ui.button("Clear long-term memory…").clicked() {
+                        self.clear_ltm_confirm = true;
+                    }
                 }
             }
             SettingsPage::Skills => {

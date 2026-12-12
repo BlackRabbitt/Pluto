@@ -11,10 +11,46 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_LOG_BYTES: u64 = 10_000_000;
 static NEXT_TURN: AtomicU64 = AtomicU64::new(1);
 
+pub fn memory_model_call_id() -> String {
+    static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let sequence = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "model-{}-{}-{sequence:016x}",
+        std::process::id(),
+        elapsed.as_nanos()
+    )
+}
+
+pub fn is_memory_event(event: &str) -> bool {
+    ["memory_", "stm_", "ltm_"]
+        .iter()
+        .any(|prefix| event.starts_with(prefix))
+}
+
 pub type LogSender = SyncSender<Entry>;
 
 #[derive(Serialize)]
-pub struct Entry {
+#[serde(untagged)]
+pub enum Entry {
+    Event(LogEvent),
+    #[serde(skip_serializing)]
+    ClearMemory(mpsc::Sender<io::Result<()>>),
+}
+
+pub fn clear_memory(log: &LogSender) -> io::Result<()> {
+    let (reply, result) = mpsc::channel();
+    log.send(Entry::ClearMemory(reply))
+        .map_err(|_| io::Error::other("Diagnostics writer is unavailable"))?;
+    result
+        .recv()
+        .map_err(|_| io::Error::other("Diagnostics writer stopped during clear"))?
+}
+
+#[derive(Serialize)]
+pub struct LogEvent {
     unix_ms: u128,
     process: u32,
     turn: u64,
@@ -49,6 +85,16 @@ impl Trace {
         self
     }
 
+    pub fn fork_with_payload_capture(&self, enabled: bool) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            turn: self.turn,
+            chat_id: self.chat_id.clone(),
+            arguments: self.arguments.clone(),
+            capture_payloads: enabled,
+        }
+    }
+
     pub fn record_payload(&self, event: &'static str, details: impl FnOnce() -> Value) {
         if self.capture_payloads {
             self.record(event, details);
@@ -61,7 +107,7 @@ impl Trace {
 
     pub fn record(&self, event: &'static str, details: impl FnOnce() -> Value) {
         if let Some(sender) = &self.sender {
-            let _ = sender.try_send(Entry {
+            let _ = sender.try_send(Entry::Event(LogEvent {
                 unix_ms: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -71,7 +117,7 @@ impl Trace {
                 chat_id: self.chat_id.clone(),
                 event,
                 details: details(),
-            });
+            }));
         }
     }
 }
@@ -82,20 +128,69 @@ pub fn start(path: PathBuf) -> io::Result<LogSender> {
         .name("pluto-diagnostics".into())
         .spawn(move || {
             let mut log = None;
-            for entry in receiver {
-                if let Err(error) = append(&path, &mut log, &entry) {
-                    eprintln!("Pluto could not write diagnostics: {error}");
-                    break;
+            for command in receiver {
+                match command {
+                    Entry::Event(entry) => {
+                        if let Err(error) = append(&path, &mut log, &entry) {
+                            eprintln!("Pluto could not write diagnostics: {error}");
+                            break;
+                        }
+                    }
+                    Entry::ClearMemory(reply) => {
+                        // Reopen the current file after its atomic replacement, with the new size.
+                        log = None;
+                        let result = clear_memory_file(&path.with_extension("previous.jsonl"))
+                            .and_then(|()| clear_memory_file(&path));
+                        let _ = reply.send(result);
+                    }
                 }
             }
         })?;
     Ok(sender)
 }
 
-fn append(path: &Path, log: &mut Option<(File, u64)>, entry: &Entry) -> io::Result<()> {
+fn clear_memory_file(path: &Path) -> io::Result<()> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut retained = Vec::with_capacity(bytes.len());
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let memory = serde_json::from_slice::<Value>(line)
+            .is_ok_and(|entry| entry["event"].as_str().is_some_and(is_memory_event));
+        if !memory {
+            retained.extend_from_slice(line);
+        }
+    }
+    if retained.len() == bytes.len() {
+        return Ok(());
+    }
+    if retained.is_empty() {
+        return fs::remove_file(path);
+    }
+    let temporary = path.with_extension(format!("{}.tmp", memory_model_call_id()));
+    let result = (|| {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&temporary)?.write_all(&retained)?;
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+fn append(path: &Path, log: &mut Option<(File, u64)>, entry: &LogEvent) -> io::Result<()> {
     let mut line = serde_json::to_vec(entry)?;
     if line.len() >= MAX_LOG_BYTES as usize {
-        line = serde_json::to_vec(&Entry {
+        line = serde_json::to_vec(&LogEvent {
             details: serde_json::json!({"request": entry.details["request"], "payload_omitted": "exceeds log size limit"}),
             chat_id: entry.chat_id.clone(),
             ..*entry
@@ -141,7 +236,9 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel(1);
         let trace = Trace::new(Some(sender.clone()), Some("1234-7-1"));
         trace.record_payload("model_request_payload", || json!({"request": 1}));
-        let entry = receiver.try_recv().expect("saved chat payload");
+        let Entry::Event(entry) = receiver.try_recv().expect("saved chat payload") else {
+            panic!("expected append");
+        };
         assert_eq!(entry.chat_id.as_deref(), Some("1234-7-1"));
         assert_eq!(entry.details["request"], 1);
 

@@ -150,6 +150,29 @@ In **Settings → VM runtime**, check the instance status, allocated vCPUs, and 
 
 ### Configure from Terminal
 
+#### Forward a LAN model server to a named VM
+
+If the model server runs on another machine on your LAN, use the SSH config
+Lima generates for the target VM. For a VM named `ltm` and a model server at
+`192.168.2.69:8080`, run these commands from the repository root on your Mac.
+If you still need to create the VM, run `pluto/vm/vm create ltm` first.
+
+```sh
+PLUTO_INSTANCE=ltm pluto/vm/vm start &&
+  ssh -F "${PLUTO_LIMA_HOME:-$HOME/.pluto-lima}/ltm/ssh.config" -S none -NT \
+    -o ExitOnForwardFailure=yes \
+    -R 127.0.0.1:8080:192.168.2.69:8080 \
+    lima-ltm
+```
+
+For another VM name, update `PLUTO_INSTANCE`, the config path, and the
+`lima-<instance>` alias. Keep the tunnel running while you use the model.
+In the VM's **Settings → Model**, use `http://127.0.0.1:8080` as the server URL
+and select the model served by the LAN endpoint. You can also use that URL
+in the TOML example below.
+
+#### Model settings in `tools.toml`
+
 To configure a model without Desktop, upload a `tools.toml` file. The `configure` command replaces that file inside the VM. On an existing VM, merge these model settings into your current file first.
 
 ```sh
@@ -166,6 +189,10 @@ EOF
 
 pluto/vm/vm configure "$pluto_model_config"
 ```
+
+To apply the file to a named VM, prefix the configure command with
+`PLUTO_INSTANCE=ltm`, using your VM's name. Pluto stores the file at
+`/var/lib/pluto/tools.toml` inside that VM.
 
 Use VM paths for registered skills and local MCP commands. To try the repo fixtures without Desktop, follow the [file setup commands](#try-the-notes-skill-and-mcp-fixture), then merge these entries into the same TOML file before running `vm configure` again.
 
@@ -324,7 +351,7 @@ Setup copies earlier OpenRC settings to `/etc/conf.d/pluto` if that file is abse
 
 ## Name or rename a VM
 
-To create a new instance called `plutoVM`, open **New VM** in Desktop and enter the name. You can set the vCPU count, RAM, and disk size before clicking **Create VM**. The defaults are 2 vCPUs, 512 MiB of RAM, and a 4 GiB disk.
+To create a new instance called `plutoVM`, open **New VM** in Desktop and enter the name. You can set the vCPU count, RAM, and disk size before clicking **Create VM**. The defaults are 2 vCPUs, 2 GiB of RAM, and a 4 GiB disk. The local memory model requires at least 2 GiB of VM RAM; existing VMs retain their allocation and must be resized before enabling STM or LTM if they are below 2 GiB.
 
 From the repository root, run `pluto/vm/vm create plutoVM` for the defaults, or pass resource overrides. The CLI takes RAM and disk sizes in GiB.
 
@@ -391,7 +418,7 @@ For startup problems, run `rc-service pluto status` as root inside the VM. For t
 
 Lima stores each VM’s disk on the Mac, usually at `~/.pluto-lima/<instance>/disk`. When `PLUTO_LIMA_HOME` is set, Lima uses that directory for Pluto VM instances. Each instance has its own workspace, settings, and chats, which persist through restarts and updates. [Lima instance storage](https://lima-vm.io/docs/dev/internals/)
 
-Pluto VM uses 2 CPUs, 512 MiB RAM, and a sparse 4 GiB disk by default. It has outbound networking. Lima disables shared mounts, automatic port forwards, and the host-loopback alias. Terminal commands and local stdio MCP servers run under a separate account with a clean environment. They can reach the explicitly forwarded model port.
+Pluto VM uses 2 CPUs, 2 GiB RAM, and a sparse 4 GiB disk by default. It has outbound networking. Lima disables shared mounts, automatic port forwards, and the host-loopback alias. Terminal commands and local stdio MCP servers run under a separate account with a clean environment. They can reach the explicitly forwarded model port.
 
 ## Copy whole folders between Mac and VM
 
@@ -536,6 +563,21 @@ pluto/vm/vm stop
 
 The fixture checks folder transfers, model settings, skill and MCP selection, tool accounts, context usage, approval decisions, cron submissions, and terminal child cancellation. A cold restart verifies the saved report, recent and archived chats, saved approvals, and stored background job results. Run the [Desktop tests](../../DEVELOPMENT.md#verify-a-change) for the shared controls.
 
+## Long-term memory database
+
+VM provisioning installs Alpine's `sqlite` package, which provides the `sqlite3`
+CLI. The LTM database is stored at `/var/lib/pluto/ltm_store.sqlite`. To inspect
+it, replace `pluto` below with the Lima instance name:
+
+```sh
+limactl shell pluto sudo -u pluto-api sqlite3 /var/lib/pluto/ltm_store.sqlite
+```
+
+Useful commands at the SQLite prompt include `.tables`, `.schema ltm_facts`, and
+SQL queries such as `SELECT fact_id, fact_key, content FROM ltm_facts LIMIT 20;`.
+The `vm install` and `vm setup` flows both run the shared provisioning script, so
+the CLI is installed on new VMs and added when an existing VM is updated.
+
 ## Short-term memory
 
 VM chat short-term memory is off by default. Update the VM's Pluto installation
@@ -544,7 +586,7 @@ to get automatic provisioning. Then enable **Short-term memory** in the VM's
 STM, counted with the local memory model's tokenizer.
 
 The first enable provisions Alpine's `llama-server` and `llama.cpp-cpu` packages
-and downloads the pinned 219 MB LFM2.5-350M QAD Q4_0 checkpoint. Pluto verifies
+and downloads the pinned 696 MB LFM2.5-1.2B-Instruct QAD Q4_0 checkpoint. Pluto verifies
 the SHA-256 before caching the model in `/var/lib/pluto/memory`. It starts the
 server as the Pluto service account on guest loopback at `127.0.0.1:18092`, using
 one CPU inference thread and a 4,096-token context. This setup runs in the
@@ -567,6 +609,55 @@ Disabling STM stops the managed server and clears the RAM snapshots. The
 downloaded packages and verified model stay available. A VM restart starts
 the server again if STM is enabled, and the saved transcript remains the
 source for rebuilding the summaries.
+
+## Memory Explorer
+
+Memory Explorer is served by Pluto on guest loopback at `127.0.0.1:18093`.
+The outer ring opens the complete archive. Related topics sit around the clock.
+Select a topic to see its current memory, earlier versions, and the original
+messages or tool results linked as evidence. Older details remain inspectable
+after they drop out of routine recall. Search also exposes legacy facts from
+before the clock upgrade.
+
+Update an existing VM from this checkout, then start the temporary SSH tunnel:
+
+```sh
+PLUTO_INSTANCE=pluto pluto/vm/vm install
+PLUTO_INSTANCE=pluto pluto/vm/vm memory-ui
+```
+
+Replace `pluto` with the VM name. After the tunnel connects, open
+`http://127.0.0.1:18093` in the Mac browser. Leave the command running while
+using the page; press Ctrl-C to close the tunnel. The web server only listens
+inside the VM on loopback; the SSH tunnel binds to host loopback. If host port
+18093 is already in use, pass another host port, such as
+`pluto/vm/vm memory-ui 18193`.
+
+The explorer reads the same SQLite memory store as `recall_memory`. Newly
+indexed messages and extracted facts appear after the next refresh. The source
+archive shows saved message and tool-result records; long records can be paged
+through in the detail view. Search uses SQLite full-text indexes and does not
+make an LLM inference call.
+
+Open **Memory logs** in the explorer to search STM and LTM events across chats
+and goal runs. The page reads the current and previous VM diagnostics files.
+Filter to failures and retries, then expand an event to inspect its JSON.
+Search by chat ID or source reference to follow related events. **Refresh**
+reloads the newest matching events. Memory Explorer shows the current LTM
+state and how many source chunks in the active batch have been checked.
+Use **Clear memory logs** to remove memory events from current and rotated
+logs. Saved memories, source records, and unrelated diagnostics are preserved.
+
+STM tokenization and completion calls and LTM extraction attempts record their
+raw request and response bodies in the VM logs alongside the token metrics.
+Choose **Model inputs and outputs** and expand an event to read the decoded
+prompt or generated text. STM completion requests use token IDs directly.
+Open **Raw HTTP body** to inspect the original JSON, output constraints, or
+an error response. **Show events for this call** finds the input, output,
+and any recorded request failure for newer calls.
+Use **Retry pending LTM source** in a chat’s Desktop Diagnostics to request a
+retry for a saved chat with pending LTM work. Earlier events only have the
+details saved when they were written.
 
 ### Background jobs and schedules
 
@@ -598,6 +689,6 @@ updates across turns.
 
 A published bookmark shows which messages the worker processed. To verify a
 correction, inspect the summary text and check for `memory_context.status = used`
-on a later turn. Memory events contain metadata. The existing model payload
+on a later turn. The main-model payload
 capture setting controls whether the injected summary appears inside captured
 main-model requests. [Memory harness architecture](../../docs/architecture.md#memory-harness)

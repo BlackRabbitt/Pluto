@@ -151,7 +151,7 @@ impl Default for NewVm {
         Self {
             name: String::new(),
             cpus: 2,
-            memory_mib: 512,
+            memory_mib: 2048,
             disk_gib: 4,
         }
     }
@@ -224,7 +224,7 @@ impl VmPicker {
                     ui.label("RAM");
                     ui.add(
                         egui::DragValue::new(&mut draft.memory_mib)
-                            .range(512..=u32::MAX)
+                            .range(2048..=u32::MAX)
                             .speed(64)
                             .suffix(" MiB"),
                     );
@@ -510,6 +510,8 @@ impl VmUsage {
 }
 
 async fn vm_usage(instance: String) -> Result<VmUsage> {
+    let resources = vm_resources(instance.clone()).await?;
+    ensure!(resources.status == "Running", "VM is stopped");
     let output = lima_command()?
         .args([
             "shell",
@@ -525,6 +527,127 @@ async fn vm_usage(instance: String) -> Result<VmUsage> {
         .await?;
     ensure!(output.status.success(), "Could not read usage from the VM");
     VmUsage::parse(std::str::from_utf8(&output.stdout)?)
+}
+
+const LOCAL_LLM_STATUS_INTERVAL: Duration = Duration::from_secs(10);
+const LOCAL_LLM_MODEL_NAME: &str = "LFM2.5-1.2B-Instruct-QAD-Q4_0";
+
+#[derive(Clone, Copy)]
+enum LocalLlmStatus {
+    Running,
+    Starting,
+    Unavailable,
+}
+
+async fn local_llm_status(instance: String) -> Result<LocalLlmStatus> {
+    let output = lima_command()?
+        .args([
+            "shell",
+            "--tty=false",
+            "--workdir=/",
+            &instance,
+            "curl",
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "2",
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{http_code}",
+            "http://127.0.0.1:18092/health",
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("Could not check the local LLM status")?;
+    if !output.status.success() {
+        return Ok(LocalLlmStatus::Unavailable);
+    }
+    Ok(match std::str::from_utf8(&output.stdout)?.trim() {
+        "200" => LocalLlmStatus::Running,
+        "503" => LocalLlmStatus::Starting,
+        _ => LocalLlmStatus::Unavailable,
+    })
+}
+
+#[derive(Default)]
+struct LocalLlmMonitor {
+    status: Lookup<LocalLlmStatus>,
+    next_check: Option<Instant>,
+}
+
+impl LocalLlmMonitor {
+    fn show(&mut self, ui: &mut egui::Ui, runtime: &Runtime, instance: &str) {
+        self.status.poll();
+        let now = Instant::now();
+        if matches!(self.status, Lookup::Complete(_))
+            && self.next_check.is_none_or(|next| next <= now)
+        {
+            self.status = Lookup::Idle;
+        }
+        if matches!(self.status, Lookup::Idle) {
+            self.status
+                .start(runtime, ui.ctx(), local_llm_status(instance.to_owned()));
+            self.next_check = Some(now + LOCAL_LLM_STATUS_INTERVAL);
+        }
+        if let Some(next) = self.next_check
+            && matches!(self.status, Lookup::Idle | Lookup::Loading(_))
+        {
+            ui.ctx()
+                .request_repaint_after(next.saturating_duration_since(now));
+        }
+        match &self.status {
+            Lookup::Complete(Ok(LocalLlmStatus::Running)) => {
+                ui.weak(format!("Local LLM · {LOCAL_LLM_MODEL_NAME} · Running"));
+            }
+            Lookup::Complete(Ok(LocalLlmStatus::Starting)) => {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("Local LLM · {LOCAL_LLM_MODEL_NAME} · Starting or busy"),
+                );
+            }
+            Lookup::Complete(Ok(LocalLlmStatus::Unavailable)) => {
+                ui.weak(format!(
+                    "Local LLM · {LOCAL_LLM_MODEL_NAME} · Not responding"
+                ));
+            }
+            Lookup::Complete(Err(error)) => {
+                ui.weak(format!(
+                    "Local LLM · {LOCAL_LLM_MODEL_NAME} · Status unavailable"
+                ))
+                .on_hover_text(format!("{error:#}"));
+            }
+            Lookup::Idle | Lookup::Loading(_) => {
+                ui.weak(format!("Local LLM · {LOCAL_LLM_MODEL_NAME} · Checking…"));
+            }
+        }
+    }
+}
+
+async fn sync_vm_clock(instance: String) -> Result<()> {
+    let timestamp = format!("@{}", chrono::Utc::now().timestamp());
+    let output = lima_command()?
+        .args([
+            "shell",
+            "--tty=false",
+            "--workdir=/",
+            &instance,
+            "sudo",
+            "-n",
+            "date",
+            "-u",
+            "-s",
+            &timestamp,
+        ])
+        .output()
+        .await?;
+    ensure!(
+        output.status.success(),
+        "Could not sync VM clock: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
 }
 
 #[derive(Default)]
@@ -556,7 +679,7 @@ impl VmUsageMonitor {
         }
         match &self.latest {
             Some(Ok(usage)) => {
-                ui.label(format!(
+                ui.weak(format!(
                     "CPU {}% · RAM {} / {} MiB used",
                     usage.cpu_percent,
                     usage.used_kib / 1024,
@@ -647,7 +770,10 @@ pub(super) struct VmClient {
     settings_load_attempted: bool,
     settings_status: Option<String>,
     resources: Lookup<VmResources>,
+    next_resources_check: Option<Instant>,
     usage: VmUsageMonitor,
+    local_llm: LocalLlmMonitor,
+    clock_sync: Lookup<()>,
 }
 
 #[derive(PartialEq)]
@@ -739,7 +865,10 @@ impl VmClient {
             settings_load_attempted: false,
             settings_status: None,
             resources: Lookup::Idle,
+            next_resources_check: None,
             usage: VmUsageMonitor::default(),
+            local_llm: LocalLlmMonitor::default(),
+            clock_sync: Lookup::Idle,
         })
     }
 
@@ -766,6 +895,7 @@ impl VmClient {
             Api(Request::ForgetApproval { .. }) => "Removing saved approval…",
             Api(Request::VmSettings) => "Loading VM settings…",
             Api(Request::SaveVmSettings { .. }) => "Saving VM settings…",
+            Api(Request::ClearLongTermMemory) => "Clearing long-term memory…",
             Api(Request::InspectSkill { .. } | Request::ImportSkill { .. }) => "Adding skill…",
             VmSettingsAction::ImportSkill(_) => "Importing skill folder…",
             _ => "Preparing turn…",
@@ -894,6 +1024,78 @@ impl VmClient {
                 self.request(Request::OpenChat { chat_id }, ui.ctx());
             }
         }
+    }
+
+    fn clock_sidebar(&mut self, ui: &mut egui::Ui) {
+        self.clock_sync.poll();
+        self.resources.poll();
+        let now_instant = Instant::now();
+        if matches!(self.resources, Lookup::Complete(_))
+            && self
+                .next_resources_check
+                .is_none_or(|next| next <= now_instant)
+        {
+            self.resources = Lookup::Idle;
+        }
+        if matches!(self.resources, Lookup::Idle) {
+            self.resources
+                .start(&self.runtime, ui.ctx(), vm_resources(self.instance.clone()));
+            self.next_resources_check = Some(now_instant + Duration::from_secs(10));
+        }
+        let now = chrono::Local::now();
+        ui.horizontal(|ui| {
+            ui.label("Local time");
+            ui.monospace(now.format("%H:%M:%S").to_string());
+        });
+        ui.horizontal(|ui| {
+            let syncing = matches!(&self.clock_sync, Lookup::Loading(_));
+            if ui
+                .add_enabled(!syncing, egui::Button::new("Sync VM clock"))
+                .on_hover_text("Sync the VM clock to this Mac")
+                .clicked()
+            {
+                self.clock_sync = Lookup::Idle;
+                self.clock_sync.start(
+                    &self.runtime,
+                    ui.ctx(),
+                    sync_vm_clock(self.instance.clone()),
+                );
+            }
+        });
+        match &self.clock_sync {
+            Lookup::Loading(_) => {
+                ui.weak("Syncing VM clock…");
+            }
+            Lookup::Complete(Ok(())) => {
+                ui.weak("VM clock synced");
+            }
+            Lookup::Complete(Err(error)) => {
+                ui.colored_label(ui.visuals().warn_fg_color, "VM clock sync failed")
+                    .on_hover_text(format!("{error:#}"));
+            }
+            Lookup::Idle => {}
+        }
+        match &self.resources {
+            Lookup::Complete(Ok(resources)) if resources.status == "Running" => {
+                self.usage.show(ui, &self.runtime, &self.instance);
+                self.local_llm.show(ui, &self.runtime, &self.instance);
+            }
+            Lookup::Complete(Ok(_)) => {
+                self.usage = VmUsageMonitor::default();
+                self.local_llm = LocalLlmMonitor::default();
+                ui.weak("VM stopped");
+            }
+            Lookup::Complete(Err(error)) => {
+                self.usage = VmUsageMonitor::default();
+                self.local_llm = LocalLlmMonitor::default();
+                ui.weak("VM resource status unavailable")
+                    .on_hover_text(format!("{error:#}"));
+            }
+            _ => {
+                ui.weak("Checking VM resources…");
+            }
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 
     fn approval(&mut self, context: &egui::Context) {
@@ -1321,13 +1523,6 @@ impl VmClient {
         if let Some(action) = action {
             self.power(action, ui.ctx());
         }
-        if (!self.busy || self.ready)
-            && matches!(&self.resources, Lookup::Complete(Ok(info)) if info.status == "Running")
-        {
-            self.usage.show(ui, &self.runtime, &self.instance);
-        } else {
-            self.usage = VmUsageMonitor::default();
-        }
         if matches!(&self.resources, Lookup::Complete(Ok(info)) if info.status == "Stopped") {
             ui.weak("Start the VM to edit its settings or chat.");
         }
@@ -1387,6 +1582,14 @@ impl eframe::App for VmClient {
                     self.switched_model = None;
                     self.composer.picker_catalog = Lookup::Idle;
                     self.settings_status = Some("Settings are up to date.".into());
+                }
+                ClientEvent::Response(Response::LongTermMemoryCleared { settings }) => {
+                    if let Some(form) = &mut self.settings_form {
+                        form.replace_settings(*settings);
+                    } else {
+                        self.settings_form = Some(VmSettingsForm::new(*settings));
+                    }
+                    self.settings_status = Some("Long-term memory was cleared.".into());
                 }
                 ClientEvent::Response(Response::Skill { name, skill }) => {
                     if let Some(form) = &mut self.settings_form {
@@ -1484,6 +1687,7 @@ impl eframe::App for VmClient {
         super::navigation_panel(context).show(context, |ui| {
             super::desktop_brand(ui, self.logo.as_ref());
             ui.weak(format!("Pluto VM · {}", self.instance));
+            self.clock_sidebar(ui);
             ui.add_space(20.0);
             if ui
                 .selectable_label(self.page == VmPage::Chat, "Chat")
@@ -1538,7 +1742,6 @@ impl eframe::App for VmClient {
             self.approval(context);
             return;
         }
-        self.usage = VmUsageMonitor::default();
         if self.page == VmPage::Diagnostics {
             egui::CentralPanel::default().show(context, |ui| {
                 if ui.link("Back to chat").clicked() {
@@ -1641,6 +1844,7 @@ async fn exchange(
             | Request::SavedApprovals
             | Request::ReadDiagnostics { .. }
             | Request::CaptureDiagnostics { .. }
+            | Request::CaptureLtmPayload { .. }
     ) {
         command.arg("--start");
     }
@@ -2130,7 +2334,7 @@ mod tests {
         click(&mut picker, position);
         let draft = picker.new_vm.as_mut().context("New VM form did not open")?;
         assert!(draft.name.is_empty());
-        assert_eq!((draft.cpus, draft.memory_mib, draft.disk_gib), (2, 512, 4));
+        assert_eq!((draft.cpus, draft.memory_mib, draft.disk_gib), (2, 2048, 4));
 
         draft.name = "Pluto-Work".into();
         render(&mut picker, Vec::new());

@@ -29,6 +29,9 @@ pub struct Config {
     pub auto_approve_tools: bool,
     pub auto_approve_packages: bool,
     pub short_term_memory: bool,
+    pub long_term_memory: bool,
+    #[serde(skip)]
+    pub ltm_store_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub terminal_approvals: Vec<TerminalApproval>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -120,6 +123,8 @@ pub struct VmSettings {
     pub auto_approve_packages: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_term_memory: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_term_memory: Option<bool>,
 }
 
 impl From<Config> for VmSettings {
@@ -132,6 +137,7 @@ impl From<Config> for VmSettings {
             auto_approve_tools: config.auto_approve_tools,
             auto_approve_packages: Some(config.auto_approve_packages),
             short_term_memory: Some(config.short_term_memory),
+            long_term_memory: Some(config.long_term_memory),
         }
     }
 }
@@ -252,6 +258,8 @@ impl Default for Config {
             auto_approve_tools: false,
             auto_approve_packages: false,
             short_term_memory: false,
+            long_term_memory: false,
+            ltm_store_path: None,
             terminal_approvals: Vec::new(),
             mcp_approvals: Vec::new(),
             skills: BTreeMap::new(),
@@ -437,6 +445,9 @@ impl Config {
         if previous.short_term_memory.is_none() && settings.short_term_memory.is_none() {
             current.short_term_memory = None;
         }
+        if previous.long_term_memory.is_none() && settings.long_term_memory.is_none() {
+            current.long_term_memory = None;
+        }
         ensure!(
             current == *previous,
             "VM settings changed. Reload them before saving."
@@ -512,6 +523,11 @@ impl Config {
             && settings.short_term_memory != previous.short_term_memory
         {
             table.insert("short_term_memory".into(), enabled.into());
+        }
+        if let Some(enabled) = settings.long_term_memory
+            && settings.long_term_memory != previous.long_term_memory
+        {
+            table.insert("long_term_memory".into(), enabled.into());
         }
         Self::write_settings(path, &toml::to_string_pretty(&table)?)
     }
@@ -1090,6 +1106,26 @@ impl<'a> ToolSet<'a> {
                 }),
             ));
         }
+        #[cfg(unix)]
+        if self.config.vm_tools && self.config.long_term_memory {
+            tools.push(function(
+                "recall_memory",
+                "Recall current long-term memories with a focused query. Use a topic:<key> reference to see earlier versions of a topic, a node:<id> reference to expand a hierarchy branch, or a source reference to read the original record. Set include_sources when the user asks for archived details.",
+                json!({
+                    "type":"object",
+                    "properties":{
+                        "query":{"type":"string","description":"Optional focused keywords or topic phrase for related facts."},
+                        "reference":{"type":"string","description":"Exact recall_reference from short-term memory."},
+                        "topic":{"type":"string","description":"Optional exact topic filter."},
+                        "limit":{"type":"integer","minimum":1,"maximum":10,"default":5},
+                        "offset":{"type":"integer","minimum":0,"description":"Next version or source character offset, depending on the reference."},
+                        "include_sources":{"type":"boolean","description":"Include matching original records alongside current memories."},
+                        "source_chars":{"type":"integer","minimum":1,"maximum":4000,"default":1200}
+                    },
+                    "additionalProperties":false
+                }),
+            ));
+        }
         if !self.config.skills.is_empty() {
             tools.push(function(
                 "find_skills",
@@ -1270,6 +1306,10 @@ impl<'a> ToolSet<'a> {
                     .filter(|name| crate::packages::valid_package_name(name))
                     .map(str::to_owned),
             },
+            "recall_memory" => ToolActivity {
+                name: "Long-term memory".into(),
+                action: Some("Search saved facts".into()),
+            },
             "find_tools" => ToolActivity {
                 name: "MCP tool discovery".into(),
                 action: Some("Find a matching tool".into()),
@@ -1299,6 +1339,7 @@ impl<'a> ToolSet<'a> {
         match name {
             "terminal" => {
                 let invocation: TerminalInvocation = serde_json::from_value(args)?;
+                validate_terminal_invocation(&invocation)?;
                 run_process(
                     &self.config.workspace,
                     self.config.vm_tools,
@@ -1308,6 +1349,8 @@ impl<'a> ToolSet<'a> {
                 .await
             }
             "find_skills" => self.find_skills(args),
+            #[cfg(unix)]
+            "recall_memory" => self.recall_memory(args).await,
             "load_skill" => {
                 let name = args["name"].as_str().context("Expected a skill name")?;
                 let skill = self
@@ -1341,6 +1384,148 @@ impl<'a> ToolSet<'a> {
             }
         }
     }
+
+    #[cfg(unix)]
+    async fn recall_memory(&self, args: Value) -> Result<String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query {
+            query: Option<String>,
+            reference: Option<String>,
+            topic: Option<String>,
+            limit: Option<usize>,
+            offset: Option<usize>,
+            source_chars: Option<usize>,
+            #[serde(default)]
+            include_sources: bool,
+        }
+        let query: Query = serde_json::from_value(args)?;
+        let text = query
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        ensure!(
+            text.is_some() || query.reference.is_some(),
+            "Provide a recall reference or a search query"
+        );
+        ensure!(
+            text.is_none_or(|text| text.chars().count() <= 256),
+            "Enter a search query of at most 256 characters"
+        );
+        ensure!(
+            query.topic.as_ref().is_none_or(|topic| topic.len() <= 100),
+            "Topic filter is too long"
+        );
+        ensure!(
+            query
+                .reference
+                .as_ref()
+                .is_none_or(|reference| !reference.trim().is_empty() && reference.len() <= 512),
+            "Invalid LTM recall reference"
+        );
+        let limit = query.limit.unwrap_or(5);
+        ensure!((1..=10).contains(&limit), "Limit must be between 1 and 10");
+        let path = self
+            .config
+            .ltm_store_path
+            .clone()
+            .context("Long-term memory store is unavailable")?;
+        let mut response = serde_json::Map::new();
+        if let Some(reference) = query.reference {
+            if let Some(key) = reference.strip_prefix("topic:") {
+                ensure!(!key.is_empty(), "Invalid LTM topic reference");
+                let offset = query.offset.unwrap_or_default();
+                let mut history = crate::vm_ltm::clock_topic(path, key.to_owned(), offset).await?;
+                let next_offset = if history.versions.len() > limit || history.next_offset.is_some()
+                {
+                    offset.checked_add(limit)
+                } else {
+                    None
+                };
+                history.versions.truncate(limit);
+                let versions: Vec<_> = history.versions.into_iter().map(|fact| json!({
+                    "stage": fact.stage, "current": fact.current, "content": fact.content,
+                    "source_reference": fact.source_ref, "observed_at_utc": fact.observed_at_utc
+                })).collect();
+                return Ok(json!({"topic_history":versions,"next_offset":next_offset}).to_string());
+            }
+            if let Some(node_id) = reference.strip_prefix("node:") {
+                let node_id = node_id
+                    .parse::<i64>()
+                    .context("Invalid LTM node reference")?;
+                let branch =
+                    crate::vm_ltm::recall_node(path, node_id, text.map(str::to_owned), limit)
+                        .await?;
+                return Ok(json!({"node_branch": branch}).to_string());
+            }
+            let source = crate::vm_ltm::source_detail(
+                path.clone(),
+                reference,
+                query.offset.unwrap_or(0),
+                query.source_chars.unwrap_or(1_200),
+            )
+            .await?
+            .context("LTM recall reference was not found")?;
+            response.insert("source".into(), serde_json::to_value(source)?);
+        }
+        let Some(text) = text else {
+            return Ok(serde_json::Value::Object(response).to_string());
+        };
+        let facts =
+            crate::vm_ltm::search(path.clone(), text.to_owned(), query.topic, limit).await?;
+        let sources = if query.include_sources || facts.is_empty() {
+            crate::vm_ltm::search_sources(path, text.to_owned(), 3).await?
+        } else {
+            Vec::new()
+        };
+        if facts.is_empty() && sources.is_empty() && response.is_empty() {
+            return Ok("No relevant long-term memories found for query.".into());
+        }
+        let mut results = Vec::new();
+        let mut tokenizer_available = true;
+        for fact in facts {
+            results.push(json!({
+                "category": fact.category,
+                "entity": fact.entity,
+                "topic": fact.topic,
+                "stage": fact.stage,
+                "content": fact.content,
+                "layer": fact.layer,
+                "hierarchy": fact.hierarchy,
+                "hidden_layers": fact.hidden_layers,
+                "confidence": fact.confidence,
+                "source_chat_id": fact.chat_id,
+                "source_seq": [fact.source_seq_start, fact.source_seq_end],
+                "observed_at_utc": fact.observed_at_utc,
+                "recall_reference": fact.recall_reference(),
+                "source_reference": fact.source_ref
+            }));
+            let candidate = json!({"memories": results}).to_string();
+            if tokenizer_available {
+                match crate::vm_ltm::count_tokens(&candidate).await {
+                    Ok(tokens) if tokens <= 500 => {}
+                    Ok(_) => {
+                        results.pop();
+                        break;
+                    }
+                    Err(_) => {
+                        tokenizer_available = false;
+                        if candidate.len() > 1_800 {
+                            results.pop();
+                            break;
+                        }
+                    }
+                }
+            } else if candidate.len() > 1_800 {
+                results.pop();
+                break;
+            }
+        }
+        response.insert("memories".into(), serde_json::Value::Array(results));
+        response.insert("source_matches".into(), serde_json::to_value(sources)?);
+        Ok(serde_json::Value::Object(response).to_string())
+    }
 }
 
 fn vm_command(executable: &str, workspace: &Path, launcher: &str) -> Command {
@@ -1355,6 +1540,19 @@ fn vm_command(executable: &str, workspace: &Path, launcher: &str) -> Command {
         executable,
     ]);
     command
+}
+
+fn validate_terminal_invocation(invocation: &TerminalInvocation) -> Result<()> {
+    ensure!(
+        !invocation.command.trim().is_empty(),
+        "Terminal command is empty. Set command to one executable and pass its arguments in args."
+    );
+    ensure!(
+        invocation.command == invocation.command.trim()
+            && !invocation.command.chars().any(char::is_whitespace),
+        "Terminal command must be one executable only. Pass flags and operands in args; for shell syntax, use command \"/bin/sh\" with args [\"-c\", \"...\"]."
+    );
+    Ok(())
 }
 
 async fn read_vm_workspace_skill(workspace: &Path, path: &Path) -> Result<String> {

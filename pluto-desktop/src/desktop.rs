@@ -1676,9 +1676,12 @@ impl Desktop {
         if !self.notice.is_empty() {
             ui.label(&self.notice);
         }
-        self.settings_page.tabs(ui);
+        self.settings_page.tabs(ui, false);
         match self.settings_page {
             SettingsPage::Model => self.standalone_model_ui(ui),
+            SettingsPage::Memory => {
+                ui.weak("Memory settings are available for VM connections.");
+            }
             SettingsPage::Skills => self.standalone_skills_ui(ui),
             SettingsPage::Mcp => self.standalone_mcp_ui(ui),
             SettingsPage::Approvals => self.standalone_approvals_ui(ui),

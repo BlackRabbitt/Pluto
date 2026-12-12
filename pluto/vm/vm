@@ -42,6 +42,7 @@ Usage: pluto/vm/vm install [--latest]
        pluto/vm/vm export --folder WORKSPACE_PATH > HOST_ZIP
        pluto/vm/vm remove --file|--folder WORKSPACE_PATH
        pluto/vm/vm forward-model HOST_PORT [VM_PORT]
+       pluto/vm/vm memory-ui [HOST_PORT]
 USAGE
     exit 2
 }
@@ -203,7 +204,7 @@ case "${1:-}" in
                     case "$value" in ''|*[!0-9]*) usage ;; esac
                     minimum=1
                     ;;
-                --memory=*) minimum=0.5 ;;
+                --memory=*) minimum=2 ;;
                 --disk=*) minimum=4 ;;
                 *) usage ;;
             esac
@@ -294,6 +295,8 @@ case "${1:-}" in
             trap '\''rm -rf -- "$source_dir"'\'' EXIT
             cd "$source_dir"
             tar -xf -
+            # Make staged sources newer than cached Cargo artifacts, even when tar preserves old mtimes.
+            find src -type f -exec touch {} +
             if ! command -v cc >/dev/null || ! command -v curl >/dev/null || ! command -v strip >/dev/null; then
                 sudo -n apk add --no-progress build-base curl ca-certificates >&2
             fi
@@ -497,6 +500,17 @@ case "${1:-}" in
         exec ssh -F "$LIMA_HOME/$instance/ssh.config" -S none -NT \
             -o ExitOnForwardFailure=yes \
             -R "127.0.0.1:$model_vm_port:127.0.0.1:$model_host_port" "lima-$instance"
+        ;;
+    memory-ui)
+        [ "$#" -ge 1 ] && [ "$#" -le 2 ] || usage
+        memory_host_port=${2:-18093}
+        port "$memory_host_port"
+        limactl start --tty=false "$instance"
+        memory_url="http://127.0.0.1:$memory_host_port"
+        printf 'Memory Explorer tunnel is starting. Open %s after this command connects. Press Ctrl-C to close the tunnel.\n' "$memory_url"
+        exec ssh -F "$LIMA_HOME/$instance/ssh.config" -S none -NT \
+            -o ExitOnForwardFailure=yes \
+            -L "127.0.0.1:$memory_host_port:127.0.0.1:18093" "lima-$instance"
         ;;
     *) usage ;;
 esac

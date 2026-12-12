@@ -293,10 +293,8 @@ impl Jobs {
         let mut state = self.state()?;
         let run_id = job.run.run_id.clone();
         let stored = self.load_job(&run_id)?;
-        let should_ingest = matches!(
-            stored.run.state,
-            GoalRunState::Running | GoalRunState::Cancelled
-        );
+        let should_ingest = stored.run.state == GoalRunState::Running
+            || (stored.run.state == GoalRunState::Cancelled && !tool_runs.is_empty());
         if should_ingest {
             if stored.run.state == GoalRunState::Running {
                 (job.run.state, job.run.outcome) = match result {
@@ -430,6 +428,24 @@ mod tests {
             assert!(!jobs.finish(&mut job, Ok("late answer".into()), Vec::new())?);
             assert_eq!(jobs.status(&queued.run_id)?.state, GoalRunState::Cancelled);
             assert!(jobs.claim()?.is_none());
+
+            let with_effects = jobs.submit("first".into(), None)?;
+            let (mut job, _) = jobs.claim()?.context("Expected run with effects")?;
+            jobs.cancel(&with_effects.run_id)?;
+            let effect = ToolRun {
+                call_id: "effect".into(),
+                tool: "terminal".into(),
+                action: "printf".into(),
+                purpose: None,
+                args: serde_json::json!({}),
+                status: pluto::history::ToolRunStatus::Succeeded,
+                result: serde_json::json!({"stdout": "already completed"}),
+            };
+            assert!(jobs.finish(&mut job, Ok("late answer".into()), vec![effect.clone()])?);
+            let stored = jobs.load_job(&with_effects.run_id)?;
+            assert_eq!(stored.run.state, GoalRunState::Cancelled);
+            assert!(stored.run.outcome.is_none());
+            assert_eq!(stored.tool_runs, vec![effect]);
             let pending = jobs.submit("first".into(), None)?;
             let one_time = jobs.submit_once("first".into(), 120)?;
             assert_eq!(one_time.state, GoalRunState::Queued);

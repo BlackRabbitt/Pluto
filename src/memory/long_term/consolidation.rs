@@ -119,7 +119,7 @@ impl LtmStore {
         Ok(self.connection.query_row(
             "SELECT f.fact_id,f.clock_key,f.source_ref,f.chat_id,f.content,f.topic,f.clock_stage,
                     f.clock_depth,f.evidence_json,s.timestamp_ms,s.message_seq
-             FROM ltm_facts f JOIN ltm_sources s ON s.source_ref=f.source_ref
+             FROM ltm_attributed_facts f JOIN ltm_sources s ON s.source_ref=f.source_ref
              WHERE f.consolidate_after_ms <= ?1 AND f.status='active'
              ORDER BY f.consolidate_after_ms,f.fact_id DESC LIMIT 1",
             [chrono::Utc::now().timestamp_millis()], read_parent,
@@ -148,7 +148,7 @@ impl LtmStore {
         let mut stmt = self.connection.prepare(
             "SELECT f.fact_id,f.clock_key,f.source_ref,f.chat_id,f.content,f.topic,f.clock_stage,
                     f.clock_depth,f.evidence_json,s.timestamp_ms,s.message_seq
-             FROM ltm_facts f JOIN ltm_sources s ON s.source_ref=f.source_ref
+             FROM ltm_attributed_facts f JOIN ltm_sources s ON s.source_ref=f.source_ref
              WHERE f.fact_id<?1 AND f.clock_key IS NOT NULL AND f.clock_depth<?2 AND f.source_ref<>?3
                AND (f.clock_key=?4 OR (f.topic=?5 AND f.topic<>'') OR f.fact_id IN
                     (SELECT rowid FROM ltm_fts WHERE ltm_fts MATCH ?6))
@@ -229,10 +229,10 @@ impl LtmStore {
     pub(super) fn clock_connections(&self) -> Result<Vec<ClockConnection>> {
         let mut stmt = self.connection.prepare(
             "SELECT f.clock_key,a.clock_key,b.clock_key,f.content,f.clock_depth
-             FROM ltm_facts f
-             JOIN ltm_facts a ON a.fact_id=f.older_fact_id
-             JOIN ltm_facts b ON b.fact_id=f.newer_fact_id
-             WHERE f.status='active' ORDER BY f.clock_depth,f.fact_id DESC LIMIT 96",
+             FROM ltm_attributed_facts f
+             JOIN ltm_attributed_facts a ON a.fact_id=f.older_fact_id
+             JOIN ltm_attributed_facts b ON b.fact_id=f.newer_fact_id
+             WHERE f.status='active' AND f.clock_key NOT LIKE 'verified-setting-%' ORDER BY f.clock_depth,f.fact_id DESC LIMIT 96",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ClockConnection {
@@ -324,6 +324,8 @@ fn connection_fact(newer: &Parent, content: String, evidence: Vec<LtmEvidence>) 
         supporting_evidence_ids: Vec::new(),
         evidence,
         stage: newer.stage,
+        expected_previous_content: None,
+        verified_retract: false,
     }
 }
 
@@ -542,7 +544,7 @@ mod tests {
                     "hidden_layers": [], "stage": "progress"
                 }]);
                 let facts = parse_facts(&output.to_string(), &spans, &source_ref)?;
-                store.commit_batch("day-ten", index, index + 1, facts)?;
+                store.commit_batch("day-ten", index, index + 1, facts, index + 1, vec![])?;
                 if index == 0 {
                     let first = store
                         .next_consolidation()?

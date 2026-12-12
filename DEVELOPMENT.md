@@ -27,6 +27,7 @@
 | Memory model startup and inference | [runtime.rs](src/memory/runtime.rs) · `ensure_runtime`, [inference.rs](src/memory/inference.rs) · `InferenceCoordinator` | [VM smoke test](docs/deployment.md#verify) |
 | Terminal command execution | [terminal.rs](src/tools/terminal.rs) · `run_process` | `pluto_loads_and_runs_the_test_notes_skill` |
 | Guest tool subprocesses and cancellation | [tool_process.rs](src/tool_process.rs) · `run` | [VM smoke test](docs/deployment.md#verify) |
+| Pluto Web and guest metrics | [web_http.rs](src/service/web_http.rs), [embedded UI](src/web/) | `web_http::tests` and the [browser smoke check](#pluto-web-browser-smoke-check) |
 | Memory Explorer HTTP routes | [memory_http.rs](src/service/memory_http.rs) · `handle_memory_explorer_request` | `memory_logs_read_rotated_entries_and_restrict_the_http_endpoint` |
 | Memory Explorer browser UI | [explorer.html](src/memory/ui/explorer.html), [logs.html](src/memory/ui/logs.html) | [Open Memory Explorer](docs/deployment.md#memory-explorer) |
 | Diagnostics | [diagnostics.rs](src/diagnostics.rs) · `Trace::record` | `background_writer_records_events` |
@@ -52,3 +53,60 @@ sh -n vm/plutovm
 ```
 
 [Provision and smoke-test a disposable VM](docs/deployment.md#verify).
+
+### Pluto Web browser smoke check
+
+On a disposable Linux host with Python 3, Node, Chromium and Playwright installed, run the web UI against the compiled guest service and a scripted model/MCP server:
+
+```sh
+cargo build --locked
+npm install --prefix /tmp/pluto-browser playwright-core
+PLUTO_PLAYWRIGHT=/tmp/pluto-browser/node_modules/playwright-core \
+  PLUTO_CHROMIUM=/usr/bin/chromium node tests/web_browser.cjs
+node tests/web_markdown.cjs
+node tests/web_chat_activity.cjs
+node --test tests/web_chat_context.cjs
+```
+
+On CI that cannot open Unix sockets, run the same browser suite against the production router and service over a test-only loopback listener:
+
+```sh
+PLUTO_PLAYWRIGHT=/tmp/pluto-browser/node_modules/playwright-core \
+  PLUTO_CHROMIUM=/usr/bin/chromium \
+  cargo test --locked --bin pluto chromium_runs_desktop_and_phone_against_service
+```
+
+This checks local HTTP/WebSocket behavior and desktop/mobile Chromium layouts. It does not configure Tailscale, need model credentials, or write your crontab. Set `PLUTO_WEB_SCREENSHOT_DIR` to capture desktop, phone, and phone Settings screenshots from the test fixture. Use an Apple Silicon Mac with Lima to verify the real SSH forward, cron dispatch, and a private Tailscale URL from a physical phone.
+
+### Verified memory restart checks
+
+With the local memory model healthy on port 18092, run both the retention and
+daily page deadline fixtures against saved chats, the LTM worker, and the real
+recall tool. Each phase runs in a fresh process against the same SQLite store.
+
+```sh
+cargo test --locked --test verified_retention_restart survives_restarts -- --ignored --nocapture
+```
+
+The daily page deadline fixture covers an explicit 07:30 CET assertion, an
+08:00 CET update, linked quotes for both versions, and a mismatched old value
+that must not override the current fact. The verified path only handles
+unambiguous statements about the daily page deadline with an explicit UTC,
+CET, or CEST time. It does not change schedules or backfill processed chats.
+
+### Failed extraction recovery
+
+The opt-in test runs a scripted localhost model through the real LTM worker,
+SQLite store, Memory Explorer API, and recall tool. Stop any running memory
+model on port 18092 first.
+
+```sh
+cargo test --locked --bin pluto ltm_failures_surface_and_replay_through_memory_explorer -- --ignored --nocapture
+```
+
+Set `PLUTO_PLAYWRIGHT` and `PLUTO_CHROMIUM` as in the browser smoke check to drive
+the recovery card from a mobile-sized Chromium session as part of this test.
+
+Assistant messages remain searchable as attributed source records. Durable
+recall excludes claims whose primary source or supporting evidence came from
+the assistant. The upgrade does not delete the archive or rewrite prior rows.

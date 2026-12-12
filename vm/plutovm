@@ -45,6 +45,7 @@ Usage: plutovm COMMAND [ARGS]
   start, stop, restart  Control the selected VM
   configure             Apply a tools.toml configuration
   api, shell            Talk to Pluto or open a guest shell
+  web-ui                Open a private tunnel to Pluto Web
   memory-ui             Open a tunnel to Memory Explorer
 
 Help: plutovm help vm | config | files | advanced
@@ -62,6 +63,7 @@ VM lifecycle and access
   plutovm start | stop | restart
   plutovm api [--start]
   plutovm shell [--workdir=PATH] [-- COMMAND [ARG...]]
+  plutovm web-ui [HOST_PORT]
   plutovm memory-ui [HOST_PORT]
 HELP
             ;;
@@ -605,6 +607,37 @@ case "${1:-}" in
         exec ssh -F "$LIMA_HOME/$instance/ssh.config" -S none -NT \
             -o ExitOnForwardFailure=yes \
             -R "127.0.0.1:$model_vm_port:127.0.0.1:$model_host_port" "lima-$instance"
+        ;;
+    web-ui)
+        [ "$#" -le 2 ] || usage
+        web_port=${2:-18094}
+        port "$web_port"
+        limactl start --tty=false "$instance"
+        ssh_uid=$(in_vm id -u)
+        case "$ssh_uid" in ''|*[!0-9]*) echo "Could not identify the VM SSH user." >&2; exit 1 ;; esac
+        # Preserve the service owner's access so it can recover stale sockets on restart.
+        in_vm sudo -n -- sh -ec '
+            socket=/run/pluto-web/http.sock
+            [ -S "$socket" ] || {
+                echo "Pluto Web socket is missing. Install the updated Pluto service first." >&2
+                exit 1
+            }
+            command -v setfacl >/dev/null || {
+                echo "Pluto Web needs the guest ACL tools. Run plutovm install, then retry." >&2
+                exit 1
+            }
+            chown pluto-api:pluto-api "$socket"
+            setfacl --set "u::rw,u:$1:rw,g::---,m::rw,o::---" "$socket"
+        ' sh "$ssh_uid"
+        if ! in_vm curl -fsS --noproxy '*' --max-time 3 \
+            --unix-socket /run/pluto-web/http.sock --output /dev/null http://localhost/; then
+            echo "Pluto Web is not listening. Restart the guest service after active work finishes, then retry." >&2
+            exit 1
+        fi
+        printf 'Pluto Web: http://127.0.0.1:%s (keep this tunnel open; Ctrl-C to close).\n' "$web_port"
+        exec ssh -F "$LIMA_HOME/$instance/ssh.config" -S none -NT \
+            -o ExitOnForwardFailure=yes \
+            -L "127.0.0.1:$web_port:/run/pluto-web/http.sock" "lima-$instance"
         ;;
     memory-ui)
         [ "$#" -ge 1 ] && [ "$#" -le 2 ] || usage

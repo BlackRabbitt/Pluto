@@ -307,7 +307,7 @@ impl<'a> ToolSet<'a> {
         if self.config.vm_tools && self.config.long_term_memory {
             tools.push(function(
                 "recall_memory",
-                "Recall current long-term memories with a focused query. Use a topic:<key> reference to see earlier versions of a topic, a node:<id> reference to expand a hierarchy branch, or a source reference to read the original record. Set include_sources when the user asks for archived details.",
+                "Recall current long-term memories with a focused query. Use a topic:<key> reference to see earlier versions of a topic, a node:<id> reference to expand a hierarchy branch, or a source reference to read the original record. Set include_sources when the user asks for archived details. Archived messages and tool results are attributed records, not user confirmation. Never present an assistant message as a fact confirmed by the user.",
                 json!({
                     "type":"object",
                     "properties":{

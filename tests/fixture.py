@@ -69,6 +69,46 @@ def model(request):
     assert abs((datetime.now(timezone.utc) - local_time).total_seconds()) < 60
     assert any(line.startswith("Local time zone: ") and line.removeprefix("Local time zone: ").strip()
                for line in system_prompt.splitlines())
+    if request["model"] in ("web-ui-fixture", "web-ui-renamed"):
+        prompt = [message["content"] for message in request["messages"]
+                  if message["role"] == "user"][-1]
+        if prompt == "Review the workspace":
+            names = [tool["function"]["name"] for tool in request["tools"]]
+            selected = [next(name for name in names if name.endswith(suffix))
+                        for suffix in ("_fixture_lookup", "_alternate_lookup")]
+            assert all(name in system_prompt for name in selected)
+            calls = [call for message in request["messages"]
+                     for call in message.get("tool_calls", [])]
+            loaded = {json.loads(call["function"]["arguments"])["name"]
+                      for call in calls if call["function"]["name"] == "load_skill"}
+            assert loaded == {"review-notes", "review-sort"}
+            if not any(call["function"]["name"] == selected[0] for call in calls):
+                return tool_call(10, selected[0], {})
+            assert "fixture lookup succeeded" in request["messages"][-1]["content"]
+            return {"usage": {"prompt_tokens": 8200, "completion_tokens": 80},
+                    "choices": [{"message": {"content": (
+                "### Workspace check-in\n\n"
+                "**Two items are ready** and one needs a decision.\n\n"
+                "- **Ready:** publish the activity cards.\n"
+                "- **Ready:** archive the drafts.\n"
+                "- **Decide:** which video opener to use.\n\n"
+                "> No changes made.\n\n"
+                "Check with `git status --short`."
+            )}}]}
+        if prompt == "Browser job":
+            return {"choices": [{"message": {"content": "Browser job completed"}}]}
+        if request["messages"][-1]["role"] == "tool":
+            result = request["messages"][-1]["content"]
+            if prompt != "Approve lookup":
+                assert "declined" in result
+                return {"choices": [{"message": {"content": "Declined without running"}}]}
+            if "fixture lookup succeeded" in result:
+                return {"choices": [{"message": {"content": "Lookup approved and completed"}}]}
+        if prompt == "Approve lookup":
+            names = [tool["function"]["name"] for tool in request["tools"]]
+            match = next((name for name in names if name.endswith("_fixture_lookup")), None)
+            return tool_call(2, match, {}) if match else tool_call(1, "find_tools", {"server": "fixture", "query": "lookup"})
+        return tool_call(3, "terminal", {"command": "printf", "args": ["should not run"]})
     if request["model"] == "tool-memory-fixture":
         messages = request["messages"]
         if messages[-1]["role"] == "user" and messages[-1]["content"] == "Recall":

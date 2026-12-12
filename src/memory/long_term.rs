@@ -21,14 +21,19 @@ use std::{
 use tokio::sync::mpsc;
 
 mod consolidation;
+mod recovery;
 
 pub use consolidation::ClockConnection;
+pub use recovery::{FailurePage, ReplayRequest};
 
 const CONNECTION_SCHEMA_VERSION: i64 = 6;
+const RECOVERY_SCHEMA_VERSION: i64 = 7;
+const AUTHORITY_SCHEMA_VERSION: i64 = 8;
 const ENDPOINT: &str = "http://127.0.0.1:18092";
 const MAX_BATCH: usize = 3;
 const MAX_SOURCE_BYTES: usize = 2_400;
 const MAX_CONTEXT_MESSAGES_PER_SIDE: usize = 4;
+const PURCHASE_CONTEXT_MESSAGES: usize = 8;
 const MAX_CONTEXT_CHARS: usize = 8_000;
 const MAX_CONTEXT_MESSAGE_CHARS: usize = 1_800;
 const LTM_OUTPUT_TOKENS: usize = 896;
@@ -243,6 +248,7 @@ struct SourceChunk {
     source_ref: String,
     message_seq: usize,
     is_tool_result: bool,
+    char_start: usize,
     text: String,
 }
 
@@ -365,6 +371,8 @@ pub enum LtmProgress {
     },
     Consolidating,
     RetryScheduled,
+    NeedsAttention,
+    Replaying,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -388,12 +396,16 @@ pub struct LtmProgressResponse {
     status: LtmProgress,
     #[serde(skip_serializing_if = "Option::is_none")]
     chats: Option<LtmChatProgress>,
+    failed_chunks: usize,
 }
 
 pub struct LtmHarness {
     chat_progress: tokio::sync::Mutex<Option<(Instant, LtmChatProgress)>>,
     progress: Arc<StdMutex<LtmProgress>>,
     queue: mpsc::Sender<Job>,
+    archive_queue: mpsc::Sender<Job>,
+    replay_queue: mpsc::Sender<i64>,
+    replaying: Arc<StdMutex<std::collections::BTreeSet<i64>>>,
     database: PathBuf,
     settings: PathBuf,
     log: LogSender,
@@ -420,6 +432,10 @@ impl LtmHarness {
 
         let (queue, mut incoming) = mpsc::channel::<Job>(32);
         let worker_queue = queue.clone();
+        let (replay_queue, mut replay_incoming) = mpsc::channel::<i64>(8);
+        let replaying = Arc::new(StdMutex::new(std::collections::BTreeSet::new()));
+        let worker_replaying = replaying.clone();
+        let (archive_queue, mut archive_incoming) = mpsc::channel::<Job>(32);
         let pending = Arc::new(StdMutex::new(BTreeMap::new()));
         let worker_pending = pending.clone();
         let capture_next = Arc::new(StdMutex::new(std::collections::BTreeSet::new()));
@@ -434,19 +450,56 @@ impl LtmHarness {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(90))
             .build()?;
+        let archive_settings = settings.clone();
+        let archive_database = database.clone();
+        let reconcile_queue = queue.clone();
+        let reconcile_pending = pending.clone();
+        // Source availability must not depend on the extractor finishing earlier jobs.
         tokio::spawn(async move {
             let mut reconcile = tokio::time::interval(Duration::from_secs(30));
             reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
+                    job = archive_incoming.recv() => {
+                        let Some(job) = job else { break; };
+                        let settings = archive_settings.clone();
+                        let database = archive_database.clone();
+                        let result = tokio::task::spawn_blocking(move || archive_job(&settings, &database, job)).await;
+                        match result {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => eprintln!("LTM source archiving failed: {error:#}"),
+                            Err(error) => eprintln!("LTM source archiving task failed: {error:#}"),
+                        }
+                    }
                     _ = reconcile.tick() => {
-                        if let Err(error) = enqueue_pending(&worker_settings, &worker_database, &worker_queue, &worker_pending).await {
+                        if let Err(error) = enqueue_pending(&archive_settings, &archive_database, &reconcile_queue, &reconcile_pending).await {
                             eprintln!("LTM reconciliation failed: {error:#}");
                         }
+                    }
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let mut consolidate = tokio::time::interval(Duration::from_secs(30));
+            consolidate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = consolidate.tick() => {
                         if Config::load_from(&worker_settings).is_ok_and(|config| config.long_term_memory)
                             && let Err(error) = consolidation::process_one(&worker_database, &client, &inference, &worker_log, &worker_progress).await {
                                 eprintln!("LTM consolidation failed: {error:#}");
                             }
+                    }
+                    Some(id) = replay_incoming.recv() => {
+                        *worker_progress.lock().unwrap() = LtmProgress::Replaying;
+                        if let Err(error) = recovery::replay(
+                            &worker_settings, &worker_database, &client,
+                            &inference, &worker_log, &worker_capture_next, id,
+                        ).await {
+                            eprintln!("LTM extraction retry failed: {error:#}");
+                        }
+                        worker_replaying.lock().unwrap().remove(&id);
+                        *worker_progress.lock().unwrap() = LtmProgress::Idle;
                     }
                     job = incoming.recv() => {
                         let Some(job) = job else { break; };
@@ -491,6 +544,9 @@ impl LtmHarness {
             chat_progress: tokio::sync::Mutex::new(None),
             progress,
             queue,
+            archive_queue,
+            replay_queue,
+            replaying,
             database,
             settings,
             log,
@@ -504,6 +560,7 @@ impl LtmHarness {
             return Ok(LtmProgressResponse {
                 status: LtmProgress::Disabled,
                 chats: None,
+                failed_chunks: 0,
             });
         }
         let mut cached = self.chat_progress.lock().await;
@@ -530,7 +587,18 @@ impl LtmHarness {
         {
             status = LtmProgress::RetryScheduled;
         }
-        Ok(LtmProgressResponse { status, chats })
+        let database = self.database.clone();
+        let failed_chunks =
+            tokio::task::spawn_blocking(move || LtmStore::open(&database)?.failed_chunk_count())
+                .await??;
+        if failed_chunks > 0 && matches!(status, LtmProgress::Idle) {
+            status = LtmProgress::NeedsAttention;
+        }
+        Ok(LtmProgressResponse {
+            status,
+            chats,
+            failed_chunks,
+        })
     }
 
     pub fn clear_memory_logs(&self) -> io::Result<()> {
@@ -541,38 +609,32 @@ impl LtmHarness {
         let Some(chat_id) = ChatStore::chat_id(path).map(str::to_owned) else {
             return;
         };
-        let result = enqueue_job(
-            &self.queue,
-            &self.pending,
-            Job {
-                source: Source::Chat(path.to_owned()),
-                chat_id: chat_id.clone(),
-                target_seq,
-            },
-        );
-        let trace = Trace::new(Some(self.log.clone()), Some(&chat_id)).with_payload_capture(false);
-        trace.record("ltm_queue", || {
-            json!({
-                "status": result.label(),
-                "target_seq": target_seq
-            })
+        self.submit(Job {
+            source: Source::Chat(path.to_owned()),
+            chat_id,
+            target_seq,
         });
     }
 
     pub fn ingest_goal(&self, path: &Path, chat_id: String, target_seq: usize) {
-        let result = enqueue_job(
-            &self.queue,
-            &self.pending,
-            Job {
-                source: Source::GoalRun(path.to_owned()),
-                chat_id: chat_id.clone(),
-                target_seq,
-            },
-        );
+        self.submit(Job {
+            source: Source::GoalRun(path.to_owned()),
+            chat_id,
+            target_seq,
+        });
+    }
+
+    fn submit(&self, job: Job) {
+        let chat_id = job.chat_id.clone();
+        let target_seq = job.target_seq;
+        // The transcript is the durable backlog for both bounded queues.
+        let archive_queued = self.archive_queue.try_send(job.clone()).is_ok();
+        let result = enqueue_job(&self.queue, &self.pending, job);
         let trace = Trace::new(Some(self.log.clone()), Some(&chat_id)).with_payload_capture(false);
         trace.record("ltm_queue", || {
             json!({
                 "status": result.label(),
+                "archive_queued": archive_queued,
                 "target_seq": target_seq
             })
         });
@@ -678,6 +740,32 @@ fn count_chat_progress(settings: &Path, database: &Path) -> Result<LtmChatProgre
     Ok(counts)
 }
 
+fn archive_job(settings: &Path, database: &Path, job: Job) -> Result<()> {
+    if !Config::load_from(settings)?.long_term_memory {
+        return Ok(());
+    }
+    let history = match job.source {
+        Source::Chat(path) => ChatStore::beside(settings).read(&path)?,
+        Source::GoalRun(path) => read_goal_transcript(&path)?.1,
+    };
+    archive_history(database, &job.chat_id, &history, job.target_seq)
+}
+
+fn archive_history(
+    database: &Path,
+    chat_id: &str,
+    history: &ChatHistory,
+    target_seq: usize,
+) -> Result<()> {
+    let end = history.messages().len().min(target_seq);
+    let mut store = LtmStore::open(database)?;
+    let start = store.source_bookmark(chat_id)?;
+    if start < end {
+        store.store_sources(chat_id, end, render_sources(history, chat_id, start, end))?;
+    }
+    Ok(())
+}
+
 async fn enqueue_pending(
     settings: &Path,
     database: &Path,
@@ -713,6 +801,9 @@ async fn enqueue_pending(
         let db_path = database.to_owned();
         let id = chat_id.clone();
         let needs_processing = tokio::task::spawn_blocking(move || {
+            if let Err(error) = archive_history(&db_path, &id, &history, target_seq) {
+                eprintln!("LTM source reconciliation failed: {error:#}");
+            }
             LtmStore::open(&db_path)?.needs_processing(&id, target_seq)
         })
         .await??;
@@ -757,6 +848,9 @@ async fn enqueue_pending(
         let db_path = database.to_owned();
         let id = chat_id.clone();
         let needs_processing = tokio::task::spawn_blocking(move || {
+            if let Err(error) = archive_history(&db_path, &id, &history, target_seq) {
+                eprintln!("LTM source reconciliation failed: {error:#}");
+            }
             LtmStore::open(&db_path)?.needs_processing(&id, target_seq)
         })
         .await??;
@@ -951,21 +1045,29 @@ async fn process_job(
             })
         });
         let mut extracted = Vec::new();
+        let mut failures = Vec::new();
         for (index, chunk) in chunks.into_iter().enumerate() {
             let chunk_started = Instant::now();
-            extracted.extend(
-                extract(
-                    settings,
-                    client,
-                    inference,
-                    &job.chat_id,
-                    &history.messages()[..end],
-                    &chunk,
-                    &trace,
-                    capture_next,
-                )
-                .await?,
-            );
+            match extract(
+                settings,
+                client,
+                inference,
+                &job.chat_id,
+                MessageContext::full(&history.messages()[..end]),
+                &chunk,
+                &trace,
+                capture_next,
+            )
+            .await?
+            {
+                Extraction::Facts(facts) => extracted.extend(facts),
+                Extraction::Failed(reason) => failures.push(recovery::ChunkFailure {
+                    source_ref: chunk.source_ref,
+                    char_start: chunk.char_start,
+                    reason,
+                }),
+                Extraction::Disabled => return Ok(()),
+            }
             completed_chunks += 1;
             chunk_seconds += chunk_started.elapsed().as_secs_f64();
             work.eta_seconds = estimate(index + 1, completed_chunks, chunk_seconds);
@@ -982,7 +1084,8 @@ async fn process_job(
         let db_path = database.to_owned();
         let chat_id = job.chat_id.clone();
         tokio::task::spawn_blocking(move || {
-            LtmStore::open(&db_path)?.commit_batch(&chat_id, start, batch_end, extracted)
+            LtmStore::open(&db_path)?
+                .commit_batch(&chat_id, start, batch_end, extracted, end, failures)
         })
         .await??;
         completed_batches += 1;
@@ -1106,6 +1209,7 @@ fn render_source_chunks(sources: &[LtmSource]) -> Vec<SourceChunk> {
                 source_ref: source.source_ref.clone(),
                 message_seq: source.message_seq,
                 is_tool_result: source.source_kind == "tool_result",
+                char_start: start,
                 text: format!(
                     "source_ref={} chat={} seq={} timestamp_utc={} kind={} role={} tool={} status={} chars=[{start},{end}):\n{content}",
                     source.source_ref,
@@ -1165,15 +1269,34 @@ fn label_passage(
     rendered
 }
 
+#[derive(Clone, Copy)]
+struct MessageContext<'a> {
+    start: usize,
+    messages: &'a [(String, String)],
+}
+
+impl<'a> MessageContext<'a> {
+    fn full(messages: &'a [(String, String)]) -> Self {
+        Self { start: 0, messages }
+    }
+
+    fn get(self, seq: usize) -> Option<&'a (String, String)> {
+        self.messages.get(seq.checked_sub(self.start)?)
+    }
+}
+
 fn surrounding_conversation(
-    messages: &[(String, String)],
+    messages: MessageContext<'_>,
     chunk: &SourceChunk,
     mut budget: usize,
     spans: &mut Vec<EvidenceSpan>,
 ) -> String {
     let center = chunk.message_seq;
-    let first = center.saturating_sub(MAX_CONTEXT_MESSAGES_PER_SIDE);
-    let last = (center + MAX_CONTEXT_MESSAGES_PER_SIDE + 1).min(messages.len());
+    let first = center
+        .saturating_sub(MAX_CONTEXT_MESSAGES_PER_SIDE)
+        .max(messages.start);
+    let last =
+        (center + MAX_CONTEXT_MESSAGES_PER_SIDE + 1).min(messages.start + messages.messages.len());
     let mut neighbors: Vec<_> = (first..last)
         .filter(|&index| index != center || chunk.is_tool_result)
         .collect();
@@ -1181,7 +1304,12 @@ fn surrounding_conversation(
 
     let mut excerpts = Vec::new();
     for index in neighbors {
-        let (role, text) = &messages[index];
+        let Some((role, text)) = messages
+            .get(index)
+            .filter(|(role, _)| !role.is_empty() && role != "assistant")
+        else {
+            continue;
+        };
         let label = format!("[message {index}, {role}]\n");
         let available = budget.saturating_sub(label.chars().count() + 2);
         let limit = available.min(MAX_CONTEXT_MESSAGE_CHARS);
@@ -1247,12 +1375,17 @@ struct ExtractedFact {
     evidence: Vec<LtmEvidence>,
     #[serde(default)]
     stage: MemoryStage,
+    // Set only by the explicit-source path; never supplied by the model.
+    #[serde(skip)]
+    expected_previous_content: Option<String>,
+    #[serde(skip)]
+    verified_retract: bool,
 }
 
 // Keep explicit user statements extractive. Context can identify the episode,
 // but the wording of a milestone always comes from the current user message.
 fn explicit_purchase_milestone(
-    messages: &[(String, String)],
+    messages: MessageContext<'_>,
     chunk: &SourceChunk,
 ) -> Option<ExtractedFact> {
     let (role, saved) = messages.get(chunk.message_seq)?;
@@ -1322,11 +1455,9 @@ fn explicit_purchase_milestone(
             .collect::<Vec<_>>()
             .join(" ")
     }
-    let previous = messages[..chunk.message_seq]
-        .iter()
-        .enumerate()
+    let previous = (chunk.message_seq.saturating_sub(PURCHASE_CONTEXT_MESSAGES)..chunk.message_seq)
         .rev()
-        .take(8)
+        .filter_map(|index| messages.get(index).map(|message| (index, message)))
         .filter(|(_, (role, _))| role == "user")
         .find_map(|(index, (_, previous))| {
             let lower = previous.to_ascii_lowercase();
@@ -1410,7 +1541,290 @@ fn explicit_purchase_milestone(
         supporting_evidence_ids: Vec::new(),
         evidence,
         stage,
+        expected_previous_content: None,
+        verified_retract: false,
     })
+}
+
+// A closed vocabulary for verified, user-reported settings. A generic model
+// candidate never gets to assign the identity or value of one of these slots.
+const VERIFIED_FIELDS: &[&str] = &[
+    "nightly snapshot retention",
+    "backup retention",
+    "log retention",
+    "snapshot retention",
+];
+
+fn verified_setting_candidate<'a>(
+    role: &str,
+    active: &'a str,
+) -> Option<(&'a str, &'static str, Option<u16>, Option<u16>)> {
+    if role != "user"
+        || active.chars().count() > MAX_EVIDENCE_SPAN_CHARS
+        || contains_secret_marker(active)
+    {
+        return None;
+    }
+    fn day_count(v: &str) -> Option<u16> {
+        if v.is_empty() || v.starts_with('0') || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let v = v.parse::<u16>().ok()?;
+        (v <= 3650).then_some(v)
+    }
+    fn valid_project(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 48
+            && name.split(' ').all(|word| {
+                !word.is_empty()
+                    && !["and", "or", "project"]
+                        .iter()
+                        .any(|blocked| word.eq_ignore_ascii_case(blocked))
+                    && word.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+    }
+    // An attributed withdrawal of an explicit old value is a compare-and-set
+    // operation. Preserve the quote and leave the archive intact.
+    let ln = active.trim();
+    if let Some(withdrawal) = ln
+        .strip_prefix("I retract the ")
+        .or_else(|| ln.strip_prefix("I withdraw the "))
+    {
+        let clause = withdrawal
+            .strip_suffix(". No replacement has been set.")
+            .or_else(|| withdrawal.strip_suffix(". No replacement is set."))
+            .or_else(|| withdrawal.strip_suffix('.'))?;
+        let (days, rest) = clause.split_once("-day ")?;
+        let (field, project) = rest
+            .split_once(" decision for Project ")
+            .or_else(|| rest.split_once(" setting for Project "))?;
+        let field = field.replace('-', " ");
+        let field = *VERIFIED_FIELDS.iter().find(|f| **f == field)?;
+        if !valid_project(project) {
+            return None;
+        }
+        return Some((project, field, None, Some(day_count(days)?)));
+    }
+    let text = active.trim().strip_suffix('.').unwrap_or(active.trim());
+    if text.contains(['?', '!', '.', '\n', '\r', ':']) && !text.starts_with("Correction: ") {
+        return None;
+    }
+    let (text, correction) = text
+        .strip_prefix("Correction: ")
+        .map_or((text, false), |t| (t, true));
+    if text.contains(['?', '!', '.', '\n', '\r', ':']) {
+        return None;
+    }
+    let retract = text
+        .strip_prefix("Forget ")
+        .or_else(|| text.strip_prefix("Retract "));
+    let assignment = text
+        .strip_prefix("I set ")
+        .or_else(|| text.strip_prefix("I changed "))
+        .or_else(|| text.strip_prefix("Set "));
+    let text = retract
+        .or(assignment)
+        .unwrap_or(text)
+        .strip_prefix("Project ")?;
+    if !correction && retract.is_none() && assignment.is_none() {
+        for (phrase, field) in [
+            (
+                " keeps nightly snapshots for ",
+                "nightly snapshot retention",
+            ),
+            (" keeps backups for ", "backup retention"),
+            (" keeps logs for ", "log retention"),
+            (" keeps snapshots for ", "snapshot retention"),
+            (
+                " retains nightly snapshots for ",
+                "nightly snapshot retention",
+            ),
+            (" retains backups for ", "backup retention"),
+            (" retains logs for ", "log retention"),
+            (" retains snapshots for ", "snapshot retention"),
+        ] {
+            if let Some((project, tail)) = text.split_once(phrase)
+                && valid_project(project)
+            {
+                return Some((
+                    project,
+                    field,
+                    Some(day_count(tail.strip_suffix(" days")?)?),
+                    None,
+                ));
+            }
+        }
+    }
+    for &field in VERIFIED_FIELDS {
+        let marker = format!(" {field}");
+        let Some((project, tail)) = text.split_once(&marker) else {
+            continue;
+        };
+        let project = project
+            .strip_suffix("'s")
+            .or_else(|| project.strip_suffix("’s"))
+            .unwrap_or(project);
+        if !valid_project(project) {
+            continue;
+        }
+        if retract.is_some() && tail.is_empty() && !correction {
+            return Some((project, field, None, None));
+        }
+        if retract.is_some() {
+            continue;
+        }
+        let tail = if assignment.is_some() {
+            tail.strip_prefix(" to ")
+        } else {
+            tail.strip_prefix(" is now ")
+                .or_else(|| tail.strip_prefix(" is "))
+                .or_else(|| tail.strip_prefix(" = "))
+        };
+        let Some(tail) = tail else {
+            continue;
+        };
+        let (days, prior) = if let Some((new, old)) = tail.split_once(" days, not ") {
+            let previous = day_count(old.strip_suffix(" days").unwrap_or(old))?;
+            (day_count(new)?, Some(previous))
+        } else {
+            if correction {
+                continue;
+            }
+            (day_count(tail.strip_suffix(" days")?)?, None)
+        };
+        if prior == Some(days) {
+            return None;
+        }
+        return Some((project, field, Some(days), prior));
+    }
+    None
+}
+
+fn explicit_retention_setting(
+    messages: MessageContext<'_>,
+    chunk: &SourceChunk,
+) -> Option<ExtractedFact> {
+    let (role, saved) = messages.get(chunk.message_seq)?;
+    let (_, active) = chunk.text.split_once('\n')?;
+    if chunk.is_tool_result || active != saved {
+        return None;
+    }
+    let (project, field, days, prior) = verified_setting_candidate(role, active)?;
+    let content = |days| format!("Project {project} {field} is {days} days.");
+    Some(ExtractedFact {
+        key: format!(
+            "verified-setting-project-{}-{}",
+            project.to_ascii_lowercase().replace(' ', "-"),
+            field.replace(' ', "-")
+        ),
+        category: "project_fact".into(),
+        hidden_layers: Vec::new(),
+        entity: Some(format!("Project {project}")),
+        topic: Some(field.into()),
+        content: days
+            .map(content)
+            .unwrap_or_else(|| format!("Project {project} {field} was withdrawn.")),
+        source_ref: chunk.source_ref.clone(),
+        active_evidence_id: String::new(),
+        supporting_evidence_ids: Vec::new(),
+        evidence: vec![LtmEvidence {
+            source_ref: chunk.source_ref.clone(),
+            quote: active.to_owned(),
+        }],
+        stage: MemoryStage::Standing,
+        expected_previous_content: prior.map(|n| content(n).to_ascii_lowercase()),
+        verified_retract: days.is_none(),
+    })
+}
+
+// This is a declared standing time, not a calendar date or a schedule edit.
+const DAILY_PAGE_DEADLINE: &str = "daily page deadline";
+
+fn daily_page_deadline_candidate(active: &str) -> Option<(String, Option<String>)> {
+    fn time(value: &str) -> Option<String> {
+        let (clock, zone) = value.split_once(' ')?;
+        let (hour, minute) = clock.split_once(':')?;
+        if hour.len() != 2
+            || minute.len() != 2
+            || !hour
+                .bytes()
+                .chain(minute.bytes())
+                .all(|b| b.is_ascii_digit())
+            || hour.parse::<u8>().ok()? >= 24
+            || minute.parse::<u8>().ok()? >= 60
+            || !matches!(zone, "utc" | "cet" | "cest")
+        {
+            return None;
+        }
+        Some(format!("{clock} {}", zone.to_ascii_uppercase()))
+    }
+
+    let text = active.trim().to_ascii_lowercase();
+    let text = text.strip_suffix('.').unwrap_or(&text);
+    let text = text.strip_prefix("correction: ").unwrap_or(text);
+    let (value, prior) = if let Some(tail) = text.strip_prefix("move the daily page deadline from ")
+    {
+        let (old, new) = tail.split_once(" to ")?;
+        (time(new)?, Some(time(old)?))
+    } else {
+        let tail = [
+            "the daily page deadline is now ",
+            "daily page deadline is now ",
+            "the daily page deadline is ",
+            "daily page deadline is ",
+            "move the daily page deadline to ",
+            "set the daily page deadline to ",
+        ]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))?;
+        match tail.split_once(", not ") {
+            Some((new, old)) => (time(new)?, Some(time(old)?)),
+            None => (time(tail)?, None),
+        }
+    };
+    (prior.as_ref() != Some(&value)).then_some((value, prior))
+}
+
+fn explicit_daily_page_deadline(
+    messages: MessageContext<'_>,
+    chunk: &SourceChunk,
+) -> Option<ExtractedFact> {
+    let (role, saved) = messages.get(chunk.message_seq)?;
+    let (_, active) = chunk.text.split_once('\n')?;
+    if chunk.is_tool_result
+        || role != "user"
+        || active != saved
+        || active.chars().count() > MAX_EVIDENCE_SPAN_CHARS
+        || contains_secret_marker(active)
+    {
+        return None;
+    }
+    let (value, prior) = daily_page_deadline_candidate(active)?;
+    let content = |value: &str| format!("The daily page deadline is {value}.");
+    Some(ExtractedFact {
+        key: "verified-setting-daily-page-deadline".into(),
+        category: "decision".into(),
+        hidden_layers: Vec::new(),
+        entity: Some("daily page".into()),
+        topic: Some(DAILY_PAGE_DEADLINE.into()),
+        content: content(&value),
+        source_ref: chunk.source_ref.clone(),
+        active_evidence_id: String::new(),
+        supporting_evidence_ids: Vec::new(),
+        evidence: vec![LtmEvidence {
+            source_ref: chunk.source_ref.clone(),
+            quote: active.to_owned(),
+        }],
+        stage: MemoryStage::Standing,
+        expected_previous_content: prior.as_deref().map(content),
+        verified_retract: false,
+    })
+}
+
+enum Extraction {
+    Facts(Vec<ExtractedFact>),
+    Failed(&'static str),
+    Disabled,
 }
 
 enum ExtractFailure {
@@ -1423,11 +1837,11 @@ async fn extract(
     client: &reqwest::Client,
     inference: &InferenceCoordinator,
     chat_id: &str,
-    messages: &[(String, String)],
+    messages: MessageContext<'_>,
     chunk: &SourceChunk,
     trace: &Trace,
     capture_next: &Arc<StdMutex<std::collections::BTreeSet<String>>>,
-) -> Result<Vec<ExtractedFact>> {
+) -> Result<Extraction> {
     let source_ref = &chunk.source_ref;
     let source = &chunk.text;
     if capture_next.lock().unwrap().remove(chat_id) {
@@ -1436,12 +1850,46 @@ async fn extract(
             || json!({"source_ref": source_ref}),
         );
     }
+    if !chunk.is_tool_result
+        && messages
+            .get(chunk.message_seq)
+            .is_some_and(|(role, _)| role == "assistant")
+    {
+        trace.record(
+            "ltm_assistant_archive_only",
+            || json!({"source_ref": source_ref}),
+        );
+        return Ok(Extraction::Facts(Vec::new()));
+    }
+    if let Some(fact) = explicit_retention_setting(messages, chunk)
+        .or_else(|| explicit_daily_page_deadline(messages, chunk))
+    {
+        trace.record(
+            "ltm_explicit_verified_setting",
+            || json!({"source_ref": source_ref}),
+        );
+        return Ok(Extraction::Facts(vec![fact]));
+    }
+    if !chunk.is_tool_result
+        && let Some((_, body)) = chunk.text.split_once('\n')
+        && {
+            let body = body.to_ascii_lowercase();
+            body.contains(DAILY_PAGE_DEADLINE)
+                || VERIFIED_FIELDS.iter().any(|field| body.contains(field))
+        }
+    {
+        trace.record(
+            "ltm_setting_archive_only",
+            || json!({"source_ref": source_ref, "reason":"no_unambiguous_user_assertion"}),
+        );
+        return Ok(Extraction::Facts(Vec::new()));
+    }
     if let Some(fact) = explicit_purchase_milestone(messages, chunk) {
         trace.record(
             "ltm_explicit_milestone",
             || json!({"source_ref": source_ref, "stage": fact.stage}),
         );
-        return Ok(vec![fact]);
+        return Ok(Extraction::Facts(vec![fact]));
     }
     let mut feedback = None;
     let related_query = source_search_query(source);
@@ -1454,7 +1902,7 @@ async fn extract(
     .await??;
     for pass in 0..=MAX_OUTPUT_RETRIES {
         if !Config::load_from(settings)?.long_term_memory {
-            return Ok(Vec::new());
+            return Ok(Extraction::Disabled);
         }
         let permit = inference.acquire_ltm().await?;
         let result = extract_once(
@@ -1468,6 +1916,19 @@ async fn extract(
         )
         .await;
         drop(permit);
+        let result = match result {
+            Ok(facts) => {
+                let active_role = if chunk.is_tool_result {
+                    Some("tool")
+                } else {
+                    messages
+                        .get(chunk.message_seq)
+                        .map(|(role, _)| role.as_str())
+                };
+                verify_extracted(client, inference, trace, pass + 1, active_role, facts).await
+            }
+            Err(error) => Err(error),
+        };
         if let Err(ExtractFailure::ModelOutput(reason)) = &result {
             trace.record("ltm_model_output_rejected", || {
                 json!({"source_ref": source_ref, "attempt": pass + 1, "failure_kind": output_failure_kind(reason)})
@@ -1478,25 +1939,7 @@ async fn extract(
             );
         }
         match result {
-            Ok(facts) => {
-                let mut verified = Vec::new();
-                for fact in facts {
-                    let permit = inference.acquire_ltm().await?;
-                    let active_role = if chunk.is_tool_result {
-                        Some("tool")
-                    } else {
-                        messages
-                            .get(chunk.message_seq)
-                            .map(|(role, _)| role.as_str())
-                    };
-                    let accepted = verify_fact(client, &fact, trace, pass + 1, active_role).await?;
-                    drop(permit);
-                    if accepted {
-                        verified.push(fact);
-                    }
-                }
-                return Ok(verified);
-            }
+            Ok(facts) => return Ok(Extraction::Facts(facts)),
             Err(ExtractFailure::Transient(error)) => return Err(error),
             Err(ExtractFailure::ModelOutput(reason)) if pass < MAX_OUTPUT_RETRIES => {
                 let retry = pass + 1;
@@ -1516,7 +1959,7 @@ async fn extract(
                 trace.record("ltm_source_skipped", || {
                     json!({"source_ref": source_ref, "failure_kind": output_failure_kind(&reason)})
                 });
-                return Ok(Vec::new());
+                return Ok(Extraction::Failed(output_failure_kind(&reason)));
             }
         }
     }
@@ -1524,7 +1967,11 @@ async fn extract(
 }
 
 fn output_failure_kind(reason: &str) -> &'static str {
-    if reason.contains("model input budget") {
+    if reason == "Memory verifier evidence exceeds the context limit" {
+        "verification_context_limit"
+    } else if reason.starts_with("Memory verifier") {
+        "invalid_verifier_response"
+    } else if reason.contains("model input budget") {
         "prompt_exceeds_context"
     } else if reason.contains("structured response was truncated") {
         "response_truncated"
@@ -1586,7 +2033,7 @@ fn output_retry_delay(retry: u32) -> Duration {
 
 async fn extract_once(
     client: &reqwest::Client,
-    messages: &[(String, String)],
+    messages: MessageContext<'_>,
     chunk: &SourceChunk,
     feedback: Option<&str>,
     attempt: u32,
@@ -1775,8 +2222,8 @@ async fn model_output(
                 json!({"model_call_id": model_call_id, "source_ref": source_ref, "attempt": attempt, "phase": phase, "http_status": status,
                     "failure_kind": "invalid_response", "error": error.to_string()})
             });
-            return Err(ExtractFailure::Transient(
-                anyhow::Error::from(error).context("Invalid memory model JSON"),
+            return Err(ExtractFailure::ModelOutput(
+                "Memory model returned invalid LTM JSON envelope".into(),
             ));
         }
     };
@@ -1883,6 +2330,27 @@ fn verification_data(fact: &ExtractedFact) -> String {
     data
 }
 
+async fn verify_extracted(
+    client: &reqwest::Client,
+    inference: &InferenceCoordinator,
+    trace: &Trace,
+    attempt: u32,
+    active_role: Option<&str>,
+    facts: Vec<ExtractedFact>,
+) -> std::result::Result<Vec<ExtractedFact>, ExtractFailure> {
+    let mut verified = Vec::new();
+    for fact in facts {
+        let _permit = inference
+            .acquire_ltm()
+            .await
+            .map_err(ExtractFailure::Transient)?;
+        if verify_fact_checked(client, &fact, trace, attempt, active_role).await? {
+            verified.push(fact);
+        }
+    }
+    Ok(verified)
+}
+
 async fn verify_fact(
     client: &reqwest::Client,
     fact: &ExtractedFact,
@@ -1890,6 +2358,20 @@ async fn verify_fact(
     attempt: u32,
     active_role: Option<&str>,
 ) -> Result<bool> {
+    match verify_fact_checked(client, fact, trace, attempt, active_role).await {
+        Ok(verdict) => Ok(verdict),
+        Err(ExtractFailure::ModelOutput(_)) => Ok(false),
+        Err(ExtractFailure::Transient(error)) => Err(error),
+    }
+}
+
+async fn verify_fact_checked(
+    client: &reqwest::Client,
+    fact: &ExtractedFact,
+    trace: &Trace,
+    attempt: u32,
+    active_role: Option<&str>,
+) -> std::result::Result<bool, ExtractFailure> {
     if !candidate_has_word_overlap(fact) {
         trace.record(
             "ltm_candidate_low_word_overlap",
@@ -1908,11 +2390,17 @@ async fn verify_fact(
         "CLAIM, STAGE, and DETAIL are proposed memory fields. CITATION passages are evidence. ACTIVE SOURCE ROLE identifies the speaker or tool for the active citation when available.",
         &data,
     );
-    if tokenize_count(client, &prompt, true).await? > LTM_PROMPT_TOKENS {
+    if tokenize_count(client, &prompt, true)
+        .await
+        .map_err(ExtractFailure::Transient)?
+        > LTM_PROMPT_TOKENS
+    {
         trace.record("ltm_candidate_rejected", || {
             json!({"source_ref": fact.source_ref, "stage": fact.stage, "attempt": attempt, "failure_kind": "verification_context_limit"})
         });
-        return Ok(false);
+        return Err(ExtractFailure::ModelOutput(
+            "Memory verifier evidence exceeds the context limit".into(),
+        ));
     }
     let body = json!({
         "prompt": prompt, "n_predict": 24, "temperature": 0, "stream": false, "cache_prompt": false,
@@ -1928,11 +2416,21 @@ async fn verify_fact(
     )
     .await
     {
-        Ok(output) => {
-            serde_json::from_str::<String>(&output).is_ok_and(|verdict| verdict == "accept")
+        Ok(output) => match serde_json::from_str::<String>(&output).as_deref() {
+            Ok("accept") => true,
+            Ok("reject") => false,
+            _ => {
+                return Err(ExtractFailure::ModelOutput(
+                    "Memory verifier must return accept or reject".into(),
+                ));
+            }
+        },
+        Err(ExtractFailure::ModelOutput(reason)) => {
+            return Err(ExtractFailure::ModelOutput(format!(
+                "Memory verifier: {reason}"
+            )));
         }
-        Err(ExtractFailure::Transient(error)) => return Err(error),
-        Err(ExtractFailure::ModelOutput(_)) => false,
+        Err(error) => return Err(error),
     };
     trace.record(
         if accepted {
@@ -1995,6 +2493,7 @@ fn parse_facts(
         ensure!(
             fact.key.len() <= 128
                 && !normalized_key.is_empty()
+                && !normalized_key.starts_with("verified-setting-")
                 && !matches!(
                     normalized_key.as_str(),
                     "active-id"
@@ -2600,6 +3099,31 @@ impl LtmStore {
             }
             transaction.commit()?;
         }
+        if schema_version < RECOVERY_SCHEMA_VERSION {
+            recovery::migrate(&mut connection)?;
+        }
+        if schema_version < AUTHORITY_SCHEMA_VERSION {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if current < AUTHORITY_SCHEMA_VERSION {
+                // Older rows stay intact. Exclude assistant-authored primary or supporting
+                // evidence from the durable read model, not from the source archive.
+                tx.execute_batch(
+                    "CREATE VIEW IF NOT EXISTS ltm_attributed_facts AS
+                     SELECT f.* FROM ltm_facts f
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM ltm_sources primary_source
+                         WHERE primary_source.source_ref=f.source_ref AND primary_source.role='assistant'
+                     ) AND NOT EXISTS (
+                         SELECT 1 FROM ltm_fact_sources link
+                         JOIN ltm_sources source USING(source_id)
+                         WHERE link.fact_id=f.fact_id AND source.role='assistant'
+                     );",
+                )?;
+                tx.pragma_update(None, "user_version", AUTHORITY_SCHEMA_VERSION)?;
+            }
+            tx.commit()?;
+        }
         Ok(Self { connection })
     }
 
@@ -2624,8 +3148,23 @@ impl LtmStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous_end = transaction
+            .query_row(
+                "SELECT indexed_seq FROM ltm_source_bookmarks WHERE chat_id=?1",
+                [chat_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let previous_end = usize::try_from(previous_end).context("Invalid LTM source bookmark")?;
+        if previous_end >= end {
+            return Ok(());
+        }
         let now = chrono::Utc::now().timestamp_millis();
-        for source in sources {
+        for source in sources
+            .into_iter()
+            .filter(|source| source.message_seq >= previous_end)
+        {
             transaction.execute(
                 "INSERT INTO ltm_sources(source_ref,chat_id,message_seq,source_kind,role,timestamp_ms,tool_call_id,tool_name,tool_action,tool_status,tool_args_json,content,updated_at_ms)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
@@ -2795,7 +3334,7 @@ impl LtmStore {
             "SELECT s.source_ref,substr(s.content,1,640)
              FROM ltm_source_fts JOIN ltm_sources s ON s.source_id=ltm_source_fts.rowid
              WHERE ltm_source_fts MATCH ?1 AND s.chat_id<>?2 AND s.timestamp_ms<?3
-               AND s.source_kind='message' AND s.role IN ('user','assistant')
+               AND s.source_kind='message' AND s.role='user'
              ORDER BY bm25(ltm_source_fts),s.timestamp_ms DESC LIMIT ?4",
         )?;
         let rows = statement.query_map(
@@ -2949,6 +3488,8 @@ impl LtmStore {
         start: usize,
         end: usize,
         facts: Vec<ExtractedFact>,
+        context_end: usize,
+        failures: Vec<recovery::ChunkFailure>,
     ) -> Result<()> {
         let transaction = self
             .connection
@@ -2966,10 +3507,36 @@ impl LtmStore {
             "LTM bookmark moved while processing a batch"
         );
         let now = chrono::Utc::now().timestamp_millis();
+        Self::save_facts(&transaction, chat_id, start, end, facts, now)?;
+        for failure in failures {
+            recovery::record(&transaction, start, end, context_end, failure, now)?;
+        }
+        transaction.execute(
+            "INSERT INTO ltm_bookmarks(chat_id,indexed_seq,updated_at_ms) VALUES(?1,?2,?3)
+             ON CONFLICT(chat_id) DO UPDATE SET indexed_seq=excluded.indexed_seq,updated_at_ms=excluded.updated_at_ms",
+            params![chat_id, i64::try_from(end)?, now],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn save_facts(
+        transaction: &rusqlite::Transaction<'_>,
+        chat_id: &str,
+        start: usize,
+        end: usize,
+        facts: Vec<ExtractedFact>,
+        now: i64,
+    ) -> Result<()> {
         let mut seen = std::collections::BTreeSet::new();
         for fact in facts {
-            let clock_key = Self::resolve_clock_key(&transaction, &fact)?;
-            let fact_key = format!("clock:{clock_key}:{}", fact.source_ref);
+            let clock_key = Self::resolve_clock_key(transaction, &fact)?;
+            let kind = if fact.verified_retract {
+                "retract"
+            } else {
+                "clock"
+            };
+            let fact_key = format!("{kind}:{clock_key}:{}", fact.source_ref);
             if clock_key.is_empty() || !seen.insert(fact_key.clone()) {
                 continue;
             }
@@ -2981,11 +3548,22 @@ impl LtmStore {
             )?;
             let previous: Option<(i64, Option<i64>, String, i64, String, String)> = transaction.query_row(
                 "SELECT f.fact_id,s.timestamp_ms,f.chat_id,s.message_seq,f.content,f.clock_stage
-                 FROM ltm_facts f JOIN ltm_sources s ON s.source_ref=f.source_ref
-                 WHERE f.clock_key=?1 AND f.status='active'",
+                 FROM ltm_attributed_facts f JOIN ltm_sources s ON s.source_ref=f.source_ref
+                 WHERE f.clock_key=?1 AND (f.status='active' OR f.fact_key LIKE 'retract:%')
+                 ORDER BY s.timestamp_ms DESC, s.message_seq DESC, f.fact_id DESC LIMIT 1",
                 [&clock_key],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
             ).optional()?;
+            if let Some(expected) = &fact.expected_previous_content {
+                if !previous
+                    .as_ref()
+                    .is_some_and(|(_, _, _, _, value, _)| value.eq_ignore_ascii_case(expected))
+                {
+                    // Unknown/mismatched prior value: retain the original in the archive,
+                    // but do not claim the correction changed this slot.
+                    continue;
+                }
+            }
             let clock_stage = fact.stage.as_str();
             let supersedes = match previous {
                 Some((
@@ -3014,7 +3592,11 @@ impl LtmStore {
                 None => None,
             };
             let current = previous.is_none() || supersedes.is_some();
-            let status = if current { "active" } else { "superseded" };
+            let status = if current && !fact.verified_retract {
+                "active"
+            } else {
+                "superseded"
+            };
             let hidden_layers = fact.hidden_layers;
             let hierarchy = hidden_layers
                 .iter()
@@ -3031,7 +3613,7 @@ impl LtmStore {
                 params![chat_id, i64::try_from(start)?, i64::try_from(end)?, fact_key, fact.category, fact.entity, fact.topic,
                     fact.content, supersedes, CLOCK_VERSION, now, source_ref,
                     serde_json::to_string(&hierarchy)?, serde_json::to_string(&hidden_layers)?,
-                    serde_json::to_string(&fact.evidence)?, clock_key, clock_stage, status, current.then_some(now)],
+                    serde_json::to_string(&fact.evidence)?, clock_key, clock_stage, status, (current && !clock_key.starts_with("verified-setting-")).then_some(now)],
             )?;
             if inserted == 0 {
                 continue;
@@ -3045,7 +3627,7 @@ impl LtmStore {
                 )?;
             }
             let node_id = ensure_durable_path_nodes(
-                &transaction,
+                transaction,
                 fact_id,
                 &fact.category,
                 &fact.content,
@@ -3056,13 +3638,8 @@ impl LtmStore {
                 "UPDATE ltm_facts SET node_id=?1 WHERE fact_id=?2",
                 params![node_id, fact_id],
             )?;
-            link_fact_evidence(&transaction, fact_id, &fact.evidence)?;
+            link_fact_evidence(transaction, fact_id, &fact.evidence)?;
         }
-        transaction.execute(
-            "INSERT INTO ltm_bookmarks(chat_id,indexed_seq,updated_at_ms) VALUES(?1,?2,?3) ON CONFLICT(chat_id) DO UPDATE SET indexed_seq=excluded.indexed_seq,updated_at_ms=excluded.updated_at_ms",
-            params![chat_id, i64::try_from(end)?, now],
-        )?;
-        transaction.commit()?;
         Ok(())
     }
 
@@ -3079,7 +3656,7 @@ impl LtmStore {
         };
         let mut statement = self.connection.prepare(
             "SELECT f.category,f.entity,f.topic,f.content,f.confidence,f.chat_id,f.source_seq_start,f.source_seq_end,f.source_ref,f.layer,f.hierarchy_json,f.node_id,s.timestamp_ms,f.hidden_layers_json,f.evidence_json,f.clock_key,f.clock_stage,f.status,f.clock_depth
-             FROM ltm_fts JOIN ltm_facts f ON f.fact_id=ltm_fts.rowid
+             FROM ltm_fts JOIN ltm_attributed_facts f ON f.fact_id=ltm_fts.rowid
              LEFT JOIN ltm_sources s ON s.source_ref=f.source_ref
              WHERE ltm_fts MATCH ?1 AND f.status='active' AND (?2 IS NULL OR lower(f.topic)=lower(?2)) AND (?3 IS NULL OR f.layer=?3) AND (?5 OR f.clock_key IS NOT NULL)
              ORDER BY bm25(ltm_fts),COALESCE(s.timestamp_ms,f.created_at_ms) DESC,f.fact_id DESC LIMIT ?4",
@@ -3106,7 +3683,18 @@ impl LtmStore {
     ) -> Result<LtmNodeRecall> {
         ensure!(
             self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM ltm_nodes WHERE node_id=?1)",
+                "WITH RECURSIVE ancestors(node_id,parent_id) AS (
+                     SELECT node_id,parent_id FROM ltm_nodes WHERE node_id=?1
+                     UNION ALL SELECT n.node_id,n.parent_id FROM ltm_nodes n JOIN ancestors a ON n.node_id=a.parent_id
+                 ), descendants(node_id) AS (
+                     SELECT node_id FROM ltm_nodes WHERE node_id=?1
+                     UNION ALL SELECT n.node_id FROM ltm_nodes n JOIN descendants d ON n.parent_id=d.node_id
+                 )
+                 SELECT EXISTS(
+                     SELECT 1 FROM ltm_attributed_facts f WHERE f.status='active'
+                     AND (f.node_id IN (SELECT node_id FROM ancestors)
+                          OR f.node_id IN (SELECT node_id FROM descendants))
+                 )",
                 [node_id],
                 |row| row.get::<_, bool>(0),
             )?,
@@ -3151,7 +3739,7 @@ impl LtmStore {
              )
              SELECT f.category,f.entity,f.topic,f.content,f.confidence,f.chat_id,
                     f.source_seq_start,f.source_seq_end,f.source_ref,f.layer,f.hierarchy_json,f.node_id,s.timestamp_ms,f.hidden_layers_json,f.evidence_json,f.clock_key,f.clock_stage,f.status,f.clock_depth
-             FROM ltm_facts f
+             FROM ltm_attributed_facts f
              LEFT JOIN ltm_sources s ON s.source_ref=f.source_ref
              WHERE f.node_id IN (SELECT node_id FROM scope_nodes)
                AND f.status='active' AND (?2 IS NULL OR f.fact_id IN
@@ -3176,7 +3764,7 @@ impl LtmStore {
             "SELECT latest.clock_key,COALESCE(NULLIF(latest.topic,''),latest.clock_key),latest.clock_stage,
                     COUNT(DISTINCT version.fact_id),COUNT(DISTINCT fs.source_id),
                     latest.hidden_layers_json,src.timestamp_ms
-             FROM ltm_facts latest
+             FROM ltm_attributed_facts latest
              JOIN ltm_facts version ON version.clock_key=latest.clock_key
              LEFT JOIN ltm_fact_sources fs ON fs.fact_id=version.fact_id
              LEFT JOIN ltm_sources src ON src.source_ref=latest.source_ref
@@ -3227,7 +3815,7 @@ impl LtmStore {
             "SELECT f.category,f.entity,f.topic,f.content,f.confidence,f.chat_id,f.source_seq_start,f.source_seq_end,
                     f.source_ref,f.layer,f.hierarchy_json,f.node_id,s.timestamp_ms,f.hidden_layers_json,
                     f.evidence_json,f.clock_key,f.clock_stage,f.status,f.clock_depth
-             FROM ltm_facts f LEFT JOIN ltm_sources s ON s.source_ref=f.source_ref
+             FROM ltm_attributed_facts f LEFT JOIN ltm_sources s ON s.source_ref=f.source_ref
              WHERE f.clock_key=?1
              ORDER BY (f.status='active') DESC,COALESCE(s.timestamp_ms,f.created_at_ms) DESC,f.fact_id DESC
              LIMIT 21 OFFSET ?2"
@@ -3246,8 +3834,8 @@ impl LtmStore {
                 "SELECT f.category,f.entity,f.topic,f.content,f.confidence,f.chat_id,f.source_seq_start,f.source_seq_end,
                         f.source_ref,f.layer,f.hierarchy_json,f.node_id,s.timestamp_ms,f.hidden_layers_json,
                         f.evidence_json,f.clock_key,f.clock_stage,f.status,f.clock_depth
-                 FROM ltm_facts connection
-                 JOIN ltm_facts f ON f.fact_id IN (connection.older_fact_id,connection.newer_fact_id)
+                 FROM ltm_attributed_facts connection
+                 JOIN ltm_attributed_facts f ON f.fact_id IN (connection.older_fact_id,connection.newer_fact_id)
                  LEFT JOIN ltm_sources s ON s.source_ref=f.source_ref
                  WHERE connection.clock_key=?1
                  ORDER BY f.fact_id=connection.newer_fact_id"
@@ -3317,7 +3905,7 @@ impl LtmStore {
         {
             let mut statement = self.connection.prepare(
                 "SELECT f.node_id,COUNT(DISTINCT f.fact_id),COUNT(DISTINCT fs.source_id)
-                 FROM ltm_facts f LEFT JOIN ltm_fact_sources fs ON fs.fact_id=f.fact_id
+                 FROM ltm_attributed_facts f LEFT JOIN ltm_fact_sources fs ON fs.fact_id=f.fact_id
                  WHERE f.status='active' GROUP BY f.node_id",
             )?;
             let rows = statement.query_map([], |row| {
@@ -3368,7 +3956,7 @@ impl LtmStore {
             }
         }
         let fact_count = usize::try_from(self.connection.query_row(
-            "SELECT COUNT(*) FROM ltm_facts WHERE status='active'",
+            "SELECT COUNT(*) FROM ltm_attributed_facts WHERE status='active'",
             [],
             |row| row.get::<_, i64>(0),
         )?)?;
@@ -3385,6 +3973,7 @@ impl LtmStore {
             [],
             |row| row.get(0),
         )?;
+        nodes.retain(|node| node.fact_count > 0);
         Ok(LtmExplorerTree {
             nodes,
             fact_count,
@@ -3402,6 +3991,7 @@ impl LtmStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute("DELETE FROM ltm_facts", [])?;
         transaction.execute("DELETE FROM ltm_fact_sources", [])?;
+        transaction.execute("DELETE FROM ltm_extraction_failures", [])?;
         transaction.execute("DELETE FROM ltm_sources", [])?;
         transaction.execute("DELETE FROM ltm_nodes WHERE node_id != 1", [])?;
         transaction.execute("DELETE FROM ltm_bookmarks", [])?;
@@ -3588,6 +4178,291 @@ mod context_tests {
     use super::*;
 
     #[test]
+    fn assistant_claims_from_older_stores_are_not_durable_recall() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("pluto-assistant-authority-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let result = (|| {
+            let path = dir.join("ltm.sqlite");
+            let mut store = LtmStore::open(&path)?;
+            let texts = [
+                "No opening time has been confirmed for Maple lab.",
+                "The Maple lab opening time is confirmed as 09:00.",
+                "The reception desk closes at 17:00.",
+            ];
+            let mut history = ChatHistory::default();
+            for (index, text) in texts.into_iter().enumerate() {
+                history.push(if index == 1 { "assistant" } else { "user" }, text.into());
+            }
+            store.store_sources("test", 3, render_sources(&history, "test", 0, 3))?;
+            // Mimic persisted rows made by the older policy, before the migration.
+            store.connection.execute_batch("DROP VIEW ltm_attributed_facts; CREATE VIEW ltm_attributed_facts AS SELECT * FROM ltm_facts; PRAGMA user_version=7;")?;
+            let fact =
+                |seq: usize, key: &str, content: &str, evidence: &[(usize, &str)]| ExtractedFact {
+                    key: key.into(),
+                    category: "decision".into(),
+                    hidden_layers: vec![],
+                    entity: None,
+                    topic: Some(key.into()),
+                    content: content.into(),
+                    source_ref: format!("test:message:{seq}"),
+                    active_evidence_id: String::new(),
+                    supporting_evidence_ids: vec![],
+                    evidence: evidence
+                        .iter()
+                        .map(|(i, quote)| LtmEvidence {
+                            source_ref: format!("test:message:{i}"),
+                            quote: (*quote).into(),
+                        })
+                        .collect(),
+                    stage: MemoryStage::Standing,
+                    expected_previous_content: None,
+                    verified_retract: false,
+                };
+            store.commit_batch(
+                "test",
+                0,
+                3,
+                vec![
+                    fact(1, "maple-lab-opening-time", texts[1], &[(1, texts[1])]),
+                    fact(
+                        0,
+                        "maple-second-path",
+                        "The user verified Maple at 09:00.",
+                        &[(0, texts[0]), (1, texts[1])],
+                    ),
+                    fact(2, "reception-desk-closing", texts[2], &[(2, texts[2])]),
+                ],
+                3,
+                vec![],
+            )?;
+            // The production migration is idempotent and restores its view definition on upgrade.
+            store
+                .connection
+                .execute("DROP VIEW ltm_attributed_facts", [])?;
+            drop(store);
+            let store = LtmStore::open(&path)?;
+            assert!(
+                store
+                    .search("Maple opening time", None, None, 10, true)?
+                    .is_empty()
+            );
+            assert!(
+                store
+                    .clock_topic("maple-lab-opening-time", 0)?
+                    .versions
+                    .is_empty()
+            );
+            assert!(
+                store
+                    .clock_topic("maple-second-path", 0)?
+                    .versions
+                    .is_empty()
+            );
+            assert_eq!(
+                store
+                    .search("reception desk closes", None, None, 10, true)?
+                    .len(),
+                1
+            );
+            let raw = store.search_sources("Maple lab 09:00", 3)?;
+            assert!(
+                raw.iter()
+                    .any(|r| r.role.as_deref() == Some("assistant") && r.preview == texts[1])
+            );
+            let retained: i64 =
+                store
+                    .connection
+                    .query_row("SELECT COUNT(*) FROM ltm_facts", [], |r| r.get(0))?;
+            assert_eq!(store.explorer_tree()?.fact_count, 1);
+            let unsupported_node: i64 = store.connection.query_row(
+                "SELECT node_id FROM ltm_facts WHERE clock_key='maple-lab-opening-time'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(store.recall_node(unsupported_node, None, 10).is_err());
+            assert_eq!(retained, 3);
+            Ok(())
+        })();
+        std::fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[test]
+    fn verified_deadline_requires_an_exact_user_statement_with_a_zone() {
+        let first = "The daily page deadline is 07:30 CET.";
+        let change = "Move the daily page deadline to 08:00 CET.";
+        let guarded = "Move the daily page deadline from 07:30 CET to 08:00 CEST.";
+        let get = |role: &str, saved: &str, active: &str, is_tool_result| {
+            let messages = vec![(role.into(), saved.into())];
+            let chunk = SourceChunk {
+                timestamp_ms: None,
+                chat_id: "fixture".into(),
+                source_ref: "fixture:message:0".into(),
+                message_seq: 0,
+                is_tool_result,
+                char_start: 0,
+                text: format!("header\n{active}"),
+            };
+            explicit_daily_page_deadline(MessageContext::full(&messages), &chunk)
+        };
+        let initial = get("user", first, first, false).unwrap();
+        let updated = get("user", change, change, false).unwrap();
+        let checked = get("user", guarded, guarded, false).unwrap();
+        assert_eq!(initial.key, updated.key);
+        assert_eq!(initial.key, checked.key);
+        assert_eq!(initial.content, first);
+        assert_eq!(updated.content, "The daily page deadline is 08:00 CET.");
+        assert_eq!(checked.content, "The daily page deadline is 08:00 CEST.");
+        assert_eq!(checked.expected_previous_content.as_deref(), Some(first));
+        assert_eq!(checked.evidence[0].quote, guarded);
+        assert_eq!(updated.expected_previous_content, None);
+        for rejected in [
+            "The daily page deadline is 08:00.",
+            "The daily page deadline is 08:00 CET tomorrow.",
+            "The daily page deadline is 24:00 CET.",
+            "The daily page deadline is 07:60 CET.",
+            "The daily page deadline is 07:30 PST.",
+            "The daily page deadline is 07:30 CET?",
+            "The daily page deadline might be 07:30 CET.",
+            "The daily page deadline is not 07:30 CET.",
+            "The weekly page deadline is 07:30 CET.",
+            "> The daily page deadline is 07:30 CET.",
+            "Move the daily page deadline from 07:30 CET to 07:30 CET.",
+            "The daily page deadline is 07:30 CET. My other deadline is 08:00 CET.",
+        ] {
+            assert!(
+                get("user", rejected, rejected, false).is_none(),
+                "{rejected}"
+            );
+        }
+        assert!(get("assistant", first, first, false).is_none());
+        assert!(get("user", first, first, true).is_none());
+        assert!(get("user", change, first, false).is_none());
+    }
+
+    #[test]
+    fn verified_retention_requires_one_exact_user_report() {
+        let direct = "I set Project Fern nightly snapshot retention to 17 days.";
+        let correct = "Correction: Project Fern nightly snapshot retention is 30 days, not 17.";
+        let get = |role: &str, saved: &str, active: &str| {
+            let messages = vec![(role.into(), saved.into())];
+            let c = SourceChunk {
+                timestamp_ms: None,
+                chat_id: "fixture".into(),
+                source_ref: "fixture:message:0".into(),
+                message_seq: 0,
+                is_tool_result: false,
+                char_start: 0,
+                text: format!("header\n{active}"),
+            };
+            explicit_retention_setting(MessageContext::full(&messages), &c)
+        };
+        let fact = get("user", direct, direct).unwrap();
+        let change = get("user", correct, correct).unwrap();
+        assert_eq!(change.key, fact.key);
+        assert_eq!(fact.expected_previous_content, None);
+        assert_eq!(
+            change.expected_previous_content.as_deref(),
+            Some("project fern nightly snapshot retention is 17 days.")
+        );
+        assert_eq!(change.evidence[0].quote, correct);
+        for (role, utterance) in [
+            ("assistant", direct),
+            ("tool", direct),
+            (
+                "user",
+                "I might set Project Fern nightly snapshot retention to 17 days.",
+            ),
+            (
+                "user",
+                "I set Project Fern nightly snapshot retention to 17 days?",
+            ),
+            (
+                "user",
+                "I set Project Fern nightly snapshot retention to 1 month.",
+            ),
+            (
+                "user",
+                "I set Project Fern nightly snapshot retention to 0 days.",
+            ),
+            (
+                "user",
+                "I set Project Fern nightly snapshot retention to 4000 days.",
+            ),
+            (
+                "user",
+                "Correction: Project Fern nightly snapshot retention is 30 days, not 30.",
+            ),
+            (
+                "user",
+                "Correction: Project Fern nightly snapshot retention is 30 days.",
+            ),
+            (
+                "user",
+                "Quote: I set Project Fern nightly snapshot retention to 17 days.",
+            ),
+        ] {
+            assert!(
+                get(role, utterance, utterance).is_none(),
+                "{role}: {utterance}"
+            );
+        }
+        assert!(get("user", "I did not make any changes.", direct).is_none());
+    }
+
+    #[test]
+    fn verified_slots_withdraw_without_becoming_a_recalled_fact() -> Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("pluto-verified-slots-{}", std::process::id()));
+        std::fs::create_dir(&directory)?;
+        let result = (|| {
+            let path = directory.join("test.sqlite");
+            let mut store = LtmStore::open(&path)?;
+            let texts = [
+                "Project Hazel keeps backups for 12 days.",
+                "Project Elm backup retention is 28 days.",
+                "I withdraw the 12-day backup-retention setting for Project Hazel. No replacement is set.",
+            ];
+            let mut history = ChatHistory::default();
+            for text in texts {
+                history.push("user", text.into());
+            }
+            let sources = render_sources(&history, "test", 0, texts.len());
+            store.store_sources("test", texts.len(), sources.clone())?;
+            let candidates = render_source_chunks(&sources)
+                .iter()
+                .map(|chunk| {
+                    explicit_retention_setting(MessageContext::full(history.messages()), chunk)
+                        .context("verified source")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            store.commit_batch("test", 0, texts.len(), candidates, texts.len(), vec![])?;
+            let facts = store.search("backup retention", None, None, 10, false)?;
+            assert_eq!(facts.len(), 1);
+            assert!(facts[0].content.contains("Project Elm"));
+            let trail = store.clock_topic("verified-setting-project-hazel-backup-retention", 0)?;
+            assert_eq!(trail.versions.len(), 2);
+            assert!(trail.versions.iter().all(|version| !version.current));
+            assert!(
+                trail
+                    .versions
+                    .iter()
+                    .any(|version| version.content.contains("withdrawn"))
+            );
+            assert!(
+                trail
+                    .versions
+                    .iter()
+                    .any(|version| version.content.contains("12 days"))
+            );
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(directory);
+        result
+    }
+
+    #[test]
     fn nearby_conversation_keeps_order_and_treats_the_target_as_a_separate_source() {
         let messages: Vec<_> = (0..11)
             .map(|index| ("user".into(), format!("Evidence for message {index}")))
@@ -3598,10 +4473,16 @@ mod context_tests {
             source_ref: "test:message:5".into(),
             message_seq: 5,
             is_tool_result: false,
+            char_start: 0,
             text: "header\nEvidence for message 5".into(),
         };
         let mut spans = Vec::new();
-        let context = surrounding_conversation(&messages, &chunk, MAX_CONTEXT_CHARS, &mut spans);
+        let context = surrounding_conversation(
+            MessageContext::full(&messages),
+            &chunk,
+            MAX_CONTEXT_CHARS,
+            &mut spans,
+        );
         assert!(context.starts_with("[message 1"));
         assert!(context.contains("[message 9"));
         assert!(!context.contains("[message 10"));
@@ -3609,13 +4490,14 @@ mod context_tests {
         assert!(context.find("[message 4").unwrap() < context.find("[message 6").unwrap());
         assert_eq!(spans[0].evidence.source_ref, "test:message:1");
 
-        let small_context = surrounding_conversation(&messages, &chunk, 30, &mut Vec::new());
+        let small_context =
+            surrounding_conversation(MessageContext::full(&messages), &chunk, 30, &mut Vec::new());
         assert!(small_context.starts_with("[message 4"));
         assert!(!small_context.contains("[message 6"));
 
         chunk.is_tool_result = true;
         assert!(
-            surrounding_conversation(&messages, &chunk, 30, &mut Vec::new())
+            surrounding_conversation(MessageContext::full(&messages), &chunk, 30, &mut Vec::new())
                 .starts_with("[message 5")
         );
     }
@@ -3647,14 +4529,16 @@ mod context_tests {
             let chunks = render_source_chunks(&sources);
             let mut facts = Vec::new();
             for chunk in &chunks {
-                if let Some(fact) = explicit_purchase_milestone(messages.messages(), chunk) {
+                if let Some(fact) =
+                    explicit_purchase_milestone(MessageContext::full(messages.messages()), chunk)
+                {
                     facts.push(fact);
                 }
             }
             assert_eq!(facts.len(), 3);
             // The linker also joins a model-generated update whose key changed.
             facts[1].key = "review-sony-tv".into();
-            store.commit_batch("tv", 0, texts.len(), facts)?;
+            store.commit_batch("tv", 0, texts.len(), facts, texts.len(), vec![])?;
 
             let tree = store.explorer_tree()?;
             assert_eq!(tree.source_count, 4);
@@ -3796,7 +4680,7 @@ mod context_tests {
             let path = directory.join("ltm.sqlite");
             let mut store = LtmStore::open(&path)?;
             let mut history = ChatHistory::default();
-            history.push("assistant", "The second option is SQLite.".into());
+            history.push("user", "The second option is SQLite.".into());
             history.push("user", "Yes, use the second option.".into());
             store.store_sources("test", 2, render_sources(&history, "test", 0, 2))?;
             store.connection.execute_batch(
@@ -3857,7 +4741,7 @@ mod context_tests {
             ));
             assert!(plain.contains("CITATION 2 (supporting)"));
             facts[0].evidence[0] = spans[1].evidence.clone();
-            store.commit_batch("test", 0, 2, facts)?;
+            store.commit_batch("test", 0, 2, facts, 2, vec![])?;
             let saved = store.search("SQLite", None, None, 10, false)?;
             assert_eq!(
                 saved[0].evidence,

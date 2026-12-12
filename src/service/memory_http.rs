@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use pluto::{
     diagnostics::{self, LogSender},
-    memory::long_term::{self, LtmHarness},
+    memory::long_term::{self, LtmHarness, ReplayRequest},
 };
 use std::{
     fs, io,
@@ -86,8 +86,8 @@ async fn handle_memory_explorer_request(
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or("/");
     let (route, query) = target.split_once('?').unwrap_or((target, ""));
-    let clear_logs = route == "/api/logs/clear";
-    let allowed_method = if clear_logs { "POST" } else { "GET" };
+    let mutation = matches!(route, "/api/logs/clear" | "/api/ltm-retry");
+    let allowed_method = if mutation { "POST" } else { "GET" };
     if method != allowed_method {
         return write_memory_http(
             &mut stream,
@@ -97,7 +97,7 @@ async fn handle_memory_explorer_request(
         )
         .await;
     }
-    if clear_logs || matches!(route, "/logs" | "/api/logs") {
+    if mutation || matches!(route, "/logs" | "/api/logs" | "/api/ltm-failures") {
         let headers = String::from_utf8_lossy(&request);
         let header = |wanted: &str| {
             let mut matching = headers
@@ -116,7 +116,7 @@ async fn handle_memory_explorer_request(
             None => matches!(*host, "127.0.0.1" | "localhost"),
         });
         let permitted = local_host.is_some_and(|host| {
-            !clear_logs || header("origin").is_some_and(|origin| origin == format!("http://{host}"))
+            !mutation || header("origin").is_some_and(|origin| origin == format!("http://{host}"))
         });
         if !permitted {
             return write_memory_http(
@@ -134,6 +134,44 @@ async fn handle_memory_explorer_request(
             "/" => MemoryHttpResponse::html(include_bytes!("../memory/ui/explorer.html")),
             "/logs" => MemoryHttpResponse::html(include_bytes!("../memory/ui/logs.html")),
             "/api/ltm-progress" => MemoryHttpResponse::json(&explorer.long_term.progress().await?)?,
+            "/api/ltm-failures" => {
+                let after = parameters
+                    .get("after")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or_default()
+                    .max(0);
+                MemoryHttpResponse::json(&explorer.long_term.extraction_failures(after).await?)?
+            }
+            "/api/ltm-retry" => match parameters
+                .get("id")
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|id| *id > 0)
+            {
+                Some(id) => {
+                    let result = explorer.long_term.retry_extraction(id).await?;
+                    match result {
+                        ReplayRequest::Queued | ReplayRequest::AlreadyQueued => {
+                            let mut response =
+                                MemoryHttpResponse::json(&serde_json::json!({"state":result}))?;
+                            response.status = "202 Accepted";
+                            response
+                        }
+                        ReplayRequest::NotFound => MemoryHttpResponse::with_error(
+                            "404 Not Found",
+                            "That failure is no longer pending.",
+                        )?,
+                        ReplayRequest::Disabled => MemoryHttpResponse::with_error(
+                            "409 Conflict",
+                            "Long-term memory is disabled.",
+                        )?,
+                        ReplayRequest::Busy => MemoryHttpResponse::with_error(
+                            "429 Too Many Requests",
+                            "The retry queue is full. Try again shortly.",
+                        )?,
+                    }
+                }
+                None => MemoryHttpResponse::error("A valid failure ID is required.")?,
+            },
             "/api/logs/clear" => {
                 let diagnostics = explorer.diagnostics.clone();
                 let long_term = explorer.long_term.clone();
@@ -359,8 +397,12 @@ impl MemoryHttpResponse {
     }
 
     fn error(message: &str) -> Result<Self> {
+        Self::with_error("400 Bad Request", message)
+    }
+
+    fn with_error(status: &'static str, message: &str) -> Result<Self> {
         Ok(Self {
-            status: "400 Bad Request",
+            status,
             content_type: "application/json; charset=utf-8",
             body: serde_json::to_vec(&serde_json::json!({"error": message}))?,
         })
@@ -545,6 +587,294 @@ mod memory_log_tests {
             })
         })();
         fs::remove_dir_all(state)?;
+        result
+    }
+}
+
+#[cfg(test)]
+mod recovery_http_tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        extract::State,
+        routing::{get, post},
+    };
+    use pluto::{
+        history::{ChatHistory, ChatStore},
+        memory::inference::InferenceCoordinator,
+        tools::{Config, ToolSet},
+    };
+    use serde_json::{Value, json};
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::{Duration, Instant},
+    };
+
+    const OLDER: &str = "The Orion status label is cobalt.";
+    const NEWER: &str = "The Orion status label is amber.";
+    const RECOVER: &str = "The check-in phrase is bronze.";
+    const NOTHING: &str = "Thank you for taking a look.";
+
+    async fn completion(
+        State(repaired): State<Arc<AtomicBool>>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let prompt = body["prompt"].as_str().unwrap_or_default();
+        let healthy = repaired.load(Ordering::SeqCst);
+        let output = if body["json_schema"]["type"] == "string" {
+            if prompt.contains(RECOVER) && !healthy {
+                "\"undecided\"".into()
+            } else {
+                "\"accept\"".into()
+            }
+        } else {
+            let active = prompt
+                .split_once("ACTIVE SOURCE\n")
+                .and_then(|(_, tail)| tail.split_once("\nNEARBY MESSAGES\n"))
+                .map(|(active, _)| active)
+                .unwrap_or_default();
+            if active.contains(OLDER) && !healthy {
+                "not json".into()
+            } else if let Some((content, key, topic)) = [
+                (OLDER, "orion-status-label", "Orion status label"),
+                (NEWER, "orion-status-label", "Orion status label"),
+                (RECOVER, "check-in-phrase", "Check-in phrase"),
+            ]
+            .into_iter()
+            .find(|(content, _, _)| active.contains(content))
+            {
+                json!([{
+                    "key":key,"category":"project_fact","hidden_layers":[],"entity":null,
+                    "topic":topic,"content":content,"active_evidence_id":"S1",
+                    "supporting_evidence_ids":[],"stage":"standing"
+                }])
+                .to_string()
+            } else {
+                "[]".into()
+            }
+        };
+        Json(json!({"content":output}))
+    }
+
+    async fn wait_until(mut check: impl AsyncFnMut() -> Result<bool>) -> Result<()> {
+        let started = Instant::now();
+        while !check().await? {
+            anyhow::ensure!(
+                started.elapsed() < Duration::from_secs(18),
+                "Timed out waiting for recovery state"
+            );
+            tokio::time::sleep(Duration::from_millis(45)).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires exclusive use of the local memory model port 18092"]
+    async fn ltm_failures_surface_and_replay_through_memory_explorer() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "pluto-recovery-http-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let model = TcpListener::bind("127.0.0.1:18092")
+            .await
+            .context("Recovery test requires the memory model port to be free")?;
+        let repaired = Arc::new(AtomicBool::new(false));
+        let router = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route(
+                "/tokenize",
+                post(|| async { Json(json!({"tokens":[1,2,3]})) }),
+            )
+            .route("/completion", post(completion))
+            .with_state(repaired.clone());
+        let model_task = tokio::spawn(async move { axum::serve(model, router).await });
+        fs::create_dir(&dir)?;
+        let result = run_recovery(&dir, repaired).await;
+        model_task.abort();
+        fs::remove_dir_all(&dir)?;
+        result
+    }
+
+    async fn run_recovery(dir: &Path, repaired: Arc<AtomicBool>) -> Result<()> {
+        let settings = dir.join("tools.toml");
+        fs::write(&settings, "long_term_memory = true\n")?;
+        let log = diagnostics::start(dir.join("memory.jsonl"))?;
+        let long_term = Arc::new(LtmHarness::start(
+            settings.clone(),
+            Arc::new(InferenceCoordinator::new()),
+            log.clone(),
+        )?);
+        let db_path = long_term.database_path();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let explorer = Arc::new(MemoryExplorer {
+            database: db_path.clone(),
+            state: dir.to_owned(),
+            long_term: long_term.clone(),
+            diagnostics: log,
+        });
+        let http = tokio::spawn(serve_memory_explorer(listener, explorer));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        let progress = format!("{base}/api/ltm-progress");
+        let failures = format!("{base}/api/ltm-failures");
+        let list = async || -> Result<Value> {
+            Ok(client
+                .get(&failures)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?)
+        };
+        let queue = async |url: &str| -> Result<_> {
+            Ok(client.post(url).header("Origin", &base).send().await?)
+        };
+        let result = async {
+            let store = ChatStore::beside(&settings);
+            let mut history = ChatHistory::default();
+            for text in [OLDER, RECOVER, NEWER, NOTHING] {
+                history.push("user", text.into());
+            }
+            let saved = store.save(None, &history)?;
+            let id = ChatStore::chat_id(&saved.path).context("valid chat id")?;
+            long_term.ingest(&saved.path, 4);
+            wait_until(async || {
+                let p: Value = client.get(&progress).send().await?.json().await?;
+                let db = rusqlite::Connection::open(&db_path)?;
+                let cursor: i64 = db.query_row(
+                    "SELECT COALESCE(MAX(indexed_seq),0) FROM ltm_bookmarks",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok(cursor == 4 && p["state"] == "needs_attention" && p["failed_chunks"] == 2)
+            })
+            .await?;
+
+            let config = Config {
+                long_term_memory: true,
+                ltm_store_path: Some(db_path.clone()),
+                ..Config::default()
+            };
+            let current = ToolSet::connect(&config, |_| {}).await;
+            let recall = async |query: &str| -> Result<Value> {
+                Ok(serde_json::from_str(
+                    &current
+                        .call("recall_memory", json!({"query":query}))
+                        .await?,
+                )?)
+            };
+            assert_eq!(
+                recall("Orion status label").await?["memories"][0]["content"],
+                NEWER
+            );
+            let missed = recall("check-in phrase").await?;
+            assert_eq!(missed["memories"], json!([]));
+            assert_eq!(missed["source_matches"][0]["preview"], RECOVER);
+            let first = list().await?;
+            assert_eq!(first["failures"][0]["reason"], "invalid_json");
+            assert_eq!(first["failures"][1]["reason"], "invalid_verifier_response");
+            assert_eq!(
+                first["failures"][0]["source_ref"],
+                format!("{id}:message:0")
+            );
+            assert_eq!(
+                first["failures"][1]["source_ref"],
+                format!("{id}:message:1")
+            );
+            assert!(
+                !first.to_string().contains(RECOVER),
+                "failure list should contain metadata only"
+            );
+            let old_retry = format!("{base}/api/ltm-retry?id={}", first["failures"][0]["id"]);
+            let missing_retry = format!("{base}/api/ltm-retry?id={}", first["failures"][1]["id"]);
+            assert_eq!(client.get(&old_retry).send().await?.status(), 405);
+            assert_eq!(client.post(&old_retry).send().await?.status(), 403);
+            assert_eq!(
+                client
+                    .post(&old_retry)
+                    .header("Origin", "https://unrelated.invalid")
+                    .send()
+                    .await?
+                    .status(),
+                403
+            );
+            assert_eq!(queue(&missing_retry).await?.status(), 202);
+            assert_eq!(
+                queue(&missing_retry).await?.json::<Value>().await?["state"],
+                "already_queued"
+            );
+            wait_until(async || {
+                let rows = list().await?;
+                Ok(
+                    rows["failures"][1]["runs"] == 2
+                        && rows["failures"][1]["retry_queued"] == false,
+                )
+            })
+            .await?;
+            repaired.store(true, Ordering::SeqCst);
+            assert_eq!(queue(&old_retry).await?.status(), 202);
+            if std::env::var_os("PLUTO_PLAYWRIGHT").is_some() {
+                let status = tokio::time::timeout(
+                    Duration::from_secs(60),
+                    tokio::process::Command::new("node")
+                        .arg("tests/ltm_recovery_browser.cjs")
+                        .arg(&base)
+                        .kill_on_drop(true)
+                        .status(),
+                )
+                .await??;
+                anyhow::ensure!(status.success(), "Memory Explorer browser check failed");
+            } else {
+                assert_eq!(queue(&missing_retry).await?.status(), 202);
+            }
+            wait_until(async || Ok(list().await?["failures"] == json!([]))).await?;
+            assert_eq!(queue(&missing_retry).await?.status(), 404);
+
+            assert_eq!(
+                recall("Orion status label").await?["memories"][0]["content"],
+                NEWER
+            );
+            let rescued = recall("check-in phrase").await?;
+            assert_eq!(rescued["memories"][0]["content"], RECOVER);
+            let reference = rescued["memories"][0]["source_reference"]
+                .as_str()
+                .context("missing evidence link")?;
+            let exact: Value = serde_json::from_str(
+                &current
+                    .call("recall_memory", json!({"reference":reference}))
+                    .await?,
+            )?;
+            assert_eq!(exact["source"]["content"], RECOVER);
+            let db = rusqlite::Connection::open(&db_path)?;
+            let rows: Vec<(String, String)> = db
+                .prepare(
+                    "SELECT content,status FROM ltm_facts WHERE clock_depth=0 ORDER BY content",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(
+                rows,
+                vec![
+                    (NEWER.into(), "active".into()),
+                    (OLDER.into(), "superseded".into()),
+                    (RECOVER.into(), "active".into())
+                ]
+            );
+            let (archive, facts): (i64, i64) = db.query_row(
+                "SELECT (SELECT indexed_seq FROM ltm_source_bookmarks WHERE chat_id=?1),
+                        (SELECT indexed_seq FROM ltm_bookmarks WHERE chat_id=?1)",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!((archive, facts), (4, 4));
+            Ok(())
+        }
+        .await;
+        http.abort();
         result
     }
 }

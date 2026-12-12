@@ -1,4 +1,7 @@
 #[cfg(unix)]
+use std::path::PathBuf;
+
+#[cfg(unix)]
 mod jobs;
 #[cfg(unix)]
 mod schedules;
@@ -14,8 +17,8 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         #[cfg(unix)]
-        [mode, state, socket] if mode == "--vm-service" => {
-            service::serve(state.into(), socket.into())
+        [mode, state, socket, web @ ..] if mode == "--vm-service" && web.len() <= 1 => {
+            service::serve(state.into(), socket.into(), web.first().map(PathBuf::from))
         }
         #[cfg(unix)]
         [mode, socket] if mode == "--vm-connect" => service::connect(socket.into()),

@@ -4,7 +4,7 @@
 description="Pluto service"
 supervisor=supervise-daemon
 command=/usr/local/bin/pluto
-command_args="--vm-service /var/lib/pluto /run/pluto/api.sock"
+command_args="--vm-service /var/lib/pluto /run/pluto/api.sock /run/pluto-web/http.sock"
 command_user=pluto-api:pluto-api
 directory=/var/lib/pluto
 umask=0077
@@ -19,4 +19,5 @@ depend() {
 
 start_pre() {
     checkpath -d -m 0700 -o pluto-api:pluto-api /run/pluto
+    checkpath -d -m 0711 -o pluto-api:pluto-api /run/pluto-web
 }

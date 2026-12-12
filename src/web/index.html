@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Pluto</title>
+  <link rel="icon" href="/pluto-icon.png">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/markdown.js"></script>
+  <script defer src="/chat-context.js"></script>
+  <script defer src="/chat-activity.js"></script>
+  <script defer src="/chat-picker.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <button id="drawer-button" aria-label="Show conversations" aria-controls="conversations" aria-expanded="false">☰</button>
+    <a class="brand" href="/" aria-label="Pluto home"><img src="/pluto-icon.png" alt="">Pluto</a>
+    <button class="status-button" id="status-button" aria-label="VM Status" aria-haspopup="dialog">
+      <span class="connection"><span class="dot" id="connection-dot"></span><span id="connection-label">VM</span></span>
+      <span class="top-metric"><span class="top-metric-label">CPU <output aria-live="off" id="top-cpu">—</output></span><svg id="mini-cpu" viewBox="0 0 300 80" preserveAspectRatio="none" aria-hidden="true"></svg></span>
+      <span class="top-metric"><span class="top-metric-label">RAM <output aria-live="off" id="top-ram">—</output></span><svg id="mini-ram" class="ram" viewBox="0 0 300 80" preserveAspectRatio="none" aria-hidden="true"></svg></span>
+      <span class="top-metric"><span class="top-metric-label">Disk <output aria-live="off" id="top-storage">—</output></span><svg id="mini-storage" class="storage" viewBox="0 0 300 80" preserveAspectRatio="none" aria-hidden="true"></svg></span>
+    </button>
+  </header>
+  <div class="workspace">
+    <aside id="conversations" aria-label="Conversations">
+      <nav class="desktop-nav" aria-label="Primary">
+        <button data-view="chat">Chat</button><button data-view="jobs">Jobs</button>
+        <button data-view="settings">Settings</button><a href="/memory">Memory</a>
+      </nav>
+      <section class="recents">
+        <p class="label">Conversations</p>
+        <button class="primary" id="new-chat">＋ New chat</button>
+        <div id="chat-list"></div>
+        <details id="archive-list" hidden><summary>Archived</summary><div id="archived-chats"></div></details>
+      </section>
+    </aside>
+    <div id="sidebar-resizer" role="separator" aria-label="Resize sidebar" aria-orientation="vertical" aria-controls="conversations" aria-valuemin="180" aria-valuemax="420" aria-valuenow="230" tabindex="0"></div>
+    <main>
+      <div id="notice" role="status" hidden></div>
+      <section class="view chat" id="view-chat" aria-labelledby="chat-title">
+        <header class="view-head chat-head">
+          <h1 id="chat-title">New chat</h1>
+          <div class="chat-context" id="chat-context">
+            <span class="chat-model" id="chat-model-name"></span>
+            <span id="chat-context-label" aria-describedby="chat-context-detail"></span>
+            <progress id="chat-context-meter" max="100" aria-label="Model context usage" hidden></progress>
+            <span class="context-detail" id="chat-context-detail"></span>
+          </div>
+          <button type="button" class="archive-action" id="move-chat" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h16v12H4zM3 4h18v4H3zM10 12h4"/></svg>
+            <span id="move-chat-label">Archive</span>
+          </button>
+        </header>
+        <div id="transcript" class="transcript" role="log" aria-label="Conversation"></div>
+        <div id="turn-status" role="status" hidden></div>
+        <section id="approval" aria-labelledby="approval-title" hidden>
+          <div><h2 id="approval-title"></h2><p id="approval-description"></p></div>
+          <div class="actions"><button id="decline">Decline</button><button class="primary" id="accept">Run once</button></div>
+        </section>
+        <form id="composer" class="composer" novalidate>
+          <div class="compose-body">
+            <div class="compose-tabs" aria-label="Message editing">
+              <button type="button" id="compose-write" aria-pressed="true">Write</button>
+              <button type="button" id="compose-preview" aria-pressed="false">Preview</button>
+              <button type="button" id="chat-picker-button" class="picker-trigger" aria-haspopup="dialog" aria-controls="chat-picker-dialog"><span aria-hidden="true">+</span> Skills <span class="picker-count" id="chat-picker-skill-count" aria-hidden="true" hidden></span></button>
+              <button type="button" id="chat-picker-tools" class="picker-trigger" aria-haspopup="dialog" aria-controls="chat-picker-dialog"><span aria-hidden="true">+</span> Tools <span class="picker-count" id="chat-picker-tool-count" aria-hidden="true" hidden></span></button>
+              <span class="compose-hint muted">Markdown</span>
+            </div>
+            <div class="picker-selected" id="chat-picker-selected" aria-label="Selected skills and tools" hidden></div>
+            <textarea id="prompt" rows="2" placeholder="Message Pluto…" aria-label="Message Pluto" required maxlength="64000"></textarea>
+            <div id="draft-preview" class="markdown-content" role="region" aria-label="Markdown preview" hidden></div>
+          </div>
+          <div class="compose-actions"><button type="submit" class="primary" id="send">Send</button>
+          <button type="button" id="disconnect-turn" hidden>Disconnect</button></div>
+        </form>
+      </section>
+      <section class="view panel" id="view-jobs" aria-labelledby="jobs-title" hidden>
+        <header class="view-head"><h1 id="jobs-title">Jobs</h1><button id="refresh-jobs">Refresh</button></header>
+        <div class="columns">
+          <section class="card"><h2>Saved goals</h2><div id="goals"></div>
+            <form id="goal-form" class="fields">
+              <label>Goal ID <input id="goal-id" required placeholder="workspace-roundup"></label>
+              <label>Prompt <textarea id="goal-prompt" rows="3" required maxlength="64000"></textarea></label>
+              <div class="actions"><button class="primary">Save goal</button><button id="run-goal" type="button" disabled>Run now</button></div>
+            </form>
+          </section>
+          <section class="card"><h2>Recent runs</h2><div id="runs"></div><div id="run-detail"></div></section>
+        </div>
+        <section class="card schedule" id="schedule-card" hidden>
+          <h2>Schedule <span id="schedule-goal"></span></h2>
+          <form id="schedule-form" class="fields">
+            <label>Frequency <select id="schedule-kind"><option value="disabled">Off</option><option value="once">Once</option><option value="recurring">Recurring</option></select></label>
+            <label id="once-fields" hidden>Date and time <input id="once-at" type="datetime-local"><small id="once-zone"></small></label>
+            <div id="recurring-fields" class="fields" hidden>
+              <label>Time <input id="recurring-time" type="time"></label>
+              <label>Time zone <input id="timezone" placeholder="Europe/Berlin" list="timezones"><datalist id="timezones"></datalist></label>
+              <fieldset><legend>Days <small>(none selected = every day)</small></legend><div class="days" id="weekdays"></div></fieldset>
+            </div>
+            <button type="submit" class="primary">Save schedule</button>
+          </form>
+        </section>
+      </section>
+      <section class="view panel" id="view-settings" aria-labelledby="settings-title" hidden>
+        <header class="view-head"><h1 id="settings-title">Settings</h1><button id="refresh-settings">Reload</button></header>
+        <nav class="settings-nav" aria-label="Settings sections">
+          <button type="button" data-settings="model" aria-current="true">Model</button>
+          <button type="button" data-settings="skills" aria-current="false">Skills</button>
+          <button type="button" data-settings="mcp" aria-current="false">MCP servers</button>
+          <button type="button" data-settings="approvals" aria-current="false">Tool approvals</button>
+          <button type="button" data-settings="memory" aria-current="false">Memory</button>
+        </nav>
+        <section class="card settings-card" id="settings-model">
+          <h2>Main model</h2><p id="model-status" class="muted"></p>
+          <form id="model-form" class="fields" inert>
+            <label>Mode <select id="model-mode"><option value="local_only">Local</option><option value="open_ai_compatible">Hosted (OpenAI-compatible)</option></select></label>
+            <label id="provider-row">Local provider <select id="model-provider"><option value="">Choose provider</option><option value="llama_cpp">llama.cpp</option><option value="ollama">Ollama</option></select></label>
+            <label>Endpoint URL <input id="model-url" type="url" autocomplete="off"></label>
+            <label>Model name <input id="model-name" autocomplete="off"></label>
+            <label>Context limit <input id="model-context" type="number" min="0" max="4294967295" step="1"></label>
+            <div class="actions"><button type="submit" class="primary">Save model</button></div>
+          </form>
+          <p id="fallback-summary" class="muted"></p>
+          <p class="muted">Model endpoints are resolved inside the VM. Manage credentials and fallback profiles from the CLI.</p>
+        </section>
+        <section class="card settings-card" id="settings-skills" hidden>
+          <h2>Skills</h2>
+          <p class="muted">Register a skill already on the VM. Import folders from your Mac using the CLI.</p>
+          <div id="settings-skill-list"></div>
+          <form id="settings-skill-form" class="fields" inert>
+            <label>Skill path in VM <input id="settings-skill-path" required placeholder="/var/lib/pluto-workspace/skills/example/SKILL.md"></label>
+            <button type="submit" class="primary">Add skill</button>
+          </form>
+        </section>
+        <section class="card settings-card" id="settings-mcp" hidden>
+          <h2>MCP servers</h2>
+          <p class="muted">Manage servers that Pluto can connect to from the VM. Keep secret values in VM environment variables.</p>
+          <div id="settings-mcp-list"></div>
+          <details id="settings-mcp-editor">
+            <summary>Add or edit a server</summary>
+            <form id="settings-mcp-form" class="fields" inert>
+              <label>Server name <input id="settings-mcp-name" autocomplete="off" required></label>
+              <label>Transport <select id="settings-mcp-transport"><option value="http">HTTP</option><option value="stdio">Local command (stdio)</option></select></label>
+              <div id="settings-mcp-http" class="fields">
+                <label>Server URL <input id="settings-mcp-url" type="url" autocomplete="off"></label>
+                <label>Token environment variable name (optional) <input id="settings-mcp-env" autocomplete="off" spellcheck="false" placeholder="PLUTO_MCP_TOKEN"></label>
+              </div>
+              <div id="settings-mcp-stdio" class="fields" hidden>
+                <label>Command <input id="settings-mcp-command" autocomplete="off" spellcheck="false"></label>
+                <label>Arguments (one per line) <textarea id="settings-mcp-args" rows="3" spellcheck="false"></textarea></label>
+              </div>
+              <div class="actions"><button type="submit" class="primary">Save server</button><button type="button" id="settings-mcp-new">New server</button></div>
+            </form>
+          </details>
+          <details>
+            <summary>Available tools</summary>
+            <button id="discover" type="button">Refresh available tools</button><div id="inventory" aria-live="polite"></div>
+          </details>
+        </section>
+        <section class="card settings-card" id="settings-approvals" hidden>
+          <h2>Tool approvals</h2>
+          <p class="muted">When auto-approval is off, new tool calls still require a decision unless a saved rule covers them.</p>
+          <form id="settings-approvals-form" class="fields" inert>
+            <label class="check"><input id="settings-auto-tools" type="checkbox"> Run new tool calls without asking</label>
+            <p class="muted">Enabling this allows terminal commands and MCP tools to run without a review prompt.</p>
+            <button type="submit" class="primary">Save approval settings</button>
+          </form>
+          <h2>Saved approvals</h2>
+          <div id="settings-rule-list" aria-live="polite">Loading saved approvals…</div>
+        </section>
+        <section class="card settings-card" id="settings-memory" hidden>
+          <h2>Memory</h2>
+          <p class="muted">Short-term memory summarizes recent chat activity. Long-term memory saves searchable facts across chats.</p>
+          <form id="memory-form" class="fields" inert>
+            <label class="check"><input id="stm" type="checkbox"> Short-term memory</label>
+            <label class="check"><input id="ltm" type="checkbox"> Long-term memory</label>
+            <div class="actions"><button type="submit" class="primary">Save memory settings</button><a href="/memory">Open Explorer</a></div>
+          </form>
+        </section>
+      </section>
+    </main>
+  </div>
+  <nav class="mobile-nav" aria-label="Primary">
+    <button data-view="chat">Chat</button><button data-view="jobs">Jobs</button>
+    <button data-view="settings">Settings</button><a href="/memory">Memory</a>
+  </nav>
+  <dialog id="chat-picker-dialog" aria-labelledby="chat-picker-title">
+    <header class="view-head"><h1 id="chat-picker-title">Skills and tools</h1><button id="chat-picker-close" type="button">Done</button></header>
+    <input id="chat-picker-search" type="search" placeholder="Find skills or tools…" aria-label="Find skills or tools">
+    <p id="chat-picker-status" class="muted" role="status"></p>
+    <div id="chat-picker-results"></div>
+  </dialog>
+  <dialog id="vm-status" aria-labelledby="vm-title">
+    <header class="view-head"><h1 id="vm-title">VM Status</h1><form method="dialog"><button>Close</button></form></header>
+    <p id="metrics-info" role="status">Last 60 seconds · updates every 2 seconds</p>
+    <section class="card"><h2>CPU <output id="cpu-value">—</output></h2><svg id="cpu-chart" class="chart" viewBox="0 0 300 80" aria-label="VM CPU usage over the last minute" role="img"></svg></section>
+    <section class="card"><h2>RAM <output id="ram-value">—</output></h2><svg id="ram-chart" class="chart ram" viewBox="0 0 300 80" aria-label="VM RAM usage over the last minute" role="img"></svg></section>
+    <section class="card"><h2>Storage <output id="storage-value">—</output></h2><svg id="storage-chart" class="chart storage" viewBox="0 0 300 80" aria-label="VM storage usage over the last minute" role="img"></svg></section>
+    <p class="muted">Guest VM only. Storage is the filesystem that holds Pluto’s data. No metrics are saved.</p>
+  </dialog>
+</body>
+</html>

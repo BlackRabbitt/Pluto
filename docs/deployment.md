@@ -353,11 +353,50 @@ STM is off by default. Set `short_term_memory = true` in the root of `tools.toml
 
 From the [guest shell](#open-a-shell-in-the-vm), check the memory model with `curl -fsS http://127.0.0.1:18092/health`. Check the Pluto service log if setup fails. Disabling STM or restarting the service clears the in-memory summary and bookmarks. The model files and saved transcripts persist.
 
+## Pluto Web
+
+Install the updated service, then keep the tunnel open:
+
+```sh
+plutovm install
+plutovm web-ui
+```
+
+Open `http://127.0.0.1:18094` on the Mac. Use `plutovm web-ui HOST_PORT` to choose another port, and `PLUTO_INSTANCE=NAME` to choose another VM. Reopen the tunnel after a guest service restart. The guest serves the UI on a separate Unix socket; there is no guest TCP listener for Pluto Web. The terminal API and standalone Memory Explorer commands are unchanged.
+
+On the phone, use the same controls as desktop: Chat and tool approvals, Jobs and schedules, Settings, Memory Explorer, and VM Status. The mobile conversation list opens from the top-left button. The top bar shows live CPU, RAM, and storage graphs for the guest. The app samples about every two seconds while the browser tab is visible and keeps the last minute in that tab only. Select the graphs to expand them. Storage refers to the filesystem that holds Pluto’s data.
+
+If a chat disconnects, reopen the saved conversation before trying again. Pluto does not automatically retry messages or approve pending calls on disconnect. Settings includes model configuration, skills, MCP servers, tool approvals, and memory on both devices. Model credentials and discretionary package installation still use the CLI. Chat renders Markdown, with a Write/Preview composer and per-message copy and timestamps when available. The chat header shows the model and context usage for the latest model request when it is reported. Turn activity lists tools and skills, with expandable result previews. Use the Skills and Tools buttons to choose multiple registered skills and MCP tools for the next message; normal tool approvals still apply. Drag the divider to resize the desktop sidebar, or use the arrow keys while the divider has focus.
+
+### Private HTTPS on a phone
+
+With the Mac and phone signed into your tailnet, keep `plutovm web-ui` running. In another Mac terminal, use [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve):
+
+```sh
+tailscale serve http://127.0.0.1:18094
+```
+
+Open the printed HTTPS URL on the phone. For a custom web port, replace `18094` in the Serve target. Keep the Mac, VM, tunnel, and Serve running while you need access. Restrict tailnet access to the intended signed-in user/devices before sharing the URL. The HTTPS route accepts requests from signed-in users through Serve; do not use Funnel, a public proxy, or router port forwarding. Any account granted this access can use the full UI, including chat, configuration and tool approvals. Other users on the Mac can access the loopback port, so only run the tunnel on a trusted Mac. This version does not have a separate Pluto login screen.
+
 ## Memory Explorer
 
 Run `plutovm memory-ui` to open an SSH tunnel to the guest's loopback web server. Open `http://127.0.0.1:18093` on the Mac. To use a different local port, pass it to the command. Keep the tunnel running while you browse.
 
 The explorer shows LTM topics, versions, and their source messages. It searches SQLite without a model call. **Memory logs** shows STM and LTM events from the current and previous diagnostics files, including recorded request and response bodies.
+
+**Failed extraction chunks** shows newly recorded failures when the model cannot
+return valid extraction or verification output after retries. The archive is
+still searchable, but a saved source is not proof of a durable fact. Open the
+source to review it or use **Retry extraction** after fixing the model or updating
+Pluto. A retry checks just that saved chunk against the original conversation
+window. It can add a verified fact or leave the archive unchanged when it finds
+nothing to save. A failed retry stays listed. Automatic retries for temporary
+server errors continue separately.
+
+Failure records survive guest restarts. A retry still waiting when Pluto stops
+can be requested again after restart. Old failures from before this feature
+aren't inferred from the logs, and retry doesn't republish the chat or change
+schedules.
 
 ### Memory diagnostics
 

@@ -96,7 +96,7 @@ The worker budgets **1,638 input tokens** and **896 output tokens** per summary 
 
 ## LTM
 
-Long-term memory persists in `/var/lib/pluto/ltm_store.sqlite`. It keeps **source records, evidence-linked topic versions, and connections between memories**. LTM uses its own worker, queue, and durable bookmarks. It can index saved conversations while STM is disabled. [LTM worker and store](../src/memory/long_term.rs)
+Long-term memory persists in `/var/lib/pluto/ltm_store.sqlite`. It keeps **source records, evidence-linked topic versions, and connections between memories**. Its background worker can index saved conversations while STM is disabled. Foreground recall reads committed records while extraction continues. [LTM worker and store](../src/memory/long_term.rs)
 
 ### Memory circle
 
@@ -126,24 +126,41 @@ flowchart LR
 
 ### From source to topic
 
-1. **Archive the source.** The worker reads saved active and archived chats and completed goal runs. It indexes messages and recorded tool results with stable source references such as `<chat-id>:message:<sequence>` and `<chat-id>:tool:<call-id>`. The archive can advance independently of fact extraction.
+1. **Archive the source.** The worker reads saved active and archived chats and completed goal runs. It indexes messages and recorded tool results with stable source references such as `<chat-id>:message:<sequence>` and `<chat-id>:tool:<call-id>`. The archive can advance independently of fact extraction. Chat JSON is stored under `/var/lib/pluto/chats`, with archived chats under `chats/archive`. Messages are ordered role/text pairs, and tool runs are indexed by their initiating user message.
 2. **Prepare evidence.** Extraction batches cover up to three saved messages. Long sources are split into bounded chunks with overlap. Tool and skill discovery results, memory recall results, and successful terminal acknowledgments without output stay in the archive and skip extraction.
-3. **Propose and verify.** An explicit purchase milestone can be resolved from user wording and surrounding conversation. For other chunks, the model proposes durable facts from the active passage and nearby or lexically related archived passages. Each proposed fact cites the active passage and up to two supporting passages. Pluto resolves the citations to original excerpts, then checks the model-generated claim for evidence and durability. New facts carry a compatibility value in the legacy confidence field.
+3. **Propose and verify.** An explicit purchase milestone can be resolved from user wording and surrounding conversation. For other chunks, the model proposes durable facts from the active passage and nearby conversation and up to three earlier lexically related archived passages. Each proposed fact cites the active passage and up to two supporting passages. Pluto resolves the citations to original excerpts, then checks the model-generated claim for evidence and durability. New facts store a fixed compatibility value in the legacy confidence column. Evidence checks determine acceptance.
 4. **Commit a version.** A newer fact updates the current state of its topic. Older arrivals remain in history. Shared evidence can reconnect a later milestone whose proposed topic key changed. Accepted facts, evidence links, and the extraction bookmark are committed together.
-5. **Consolidate independently.** A pending pass can pair the current fact with a related verified memory. The model proposes a deeper statement using evidence from both parents. A same-topic pair can fall back to an ordered timeline from the two verified statements. Temporary model failures defer consolidation while the saved topic stays available. [Extraction and topic updates](../src/memory/long_term.rs) · [Consolidation](../src/memory/long_term/consolidation.rs)
+5. **Consolidate independently.** A pending pass can pair the current fact with a related verified memory. The model proposes a deeper statement citing a passage from each parent. Verification checks those passages and the latest reported state. A same-topic pair can fall back to an ordered timeline from the two verified statements. Temporary model failures defer consolidation while the saved topic stays available. [Extraction and topic updates](../src/memory/long_term.rs) · [Consolidation](../src/memory/long_term/consolidation.rs)
 
 ### Storage, recovery, and recall
 
 | Component | Current behavior |
 | --- | --- |
-| SQLite and indexes | Bundled SQLite uses WAL and FTS5 for fact and source search. Schema version 6 adds consolidation depth, parent fact IDs, and a pending-consolidation timestamp. Topic versions and linked evidence remain inspectable. |
-| Durable progress | The worker keeps separate source and extraction bookmarks and a 32-entry notification queue. Startup and periodic reconciliation compare saved activity with the bookmarks. Transient errors use per-source backoff. Invalid model output can receive two corrective retries, then the chunk is skipped with a diagnostic while its archived source remains available. |
-| Routine recall | `recall_memory` searches current memories lexically, with FTS5 BM25 ranking. It defaults to five facts and accepts up to ten. The fact array is capped at 500 local-tokenizer tokens, or 1,800 bytes if tokenization is unavailable. Raw source search can supplement the results or provide evidence when there is no fact match. |
+| SQLite and indexes | Bundled SQLite uses WAL and FTS5, with a 200 ms busy timeout. Tokio dispatches database work through `spawn_blocking`. Facts and source records have separate lexical indexes. |
+| Durable progress | The worker keeps separate source and extraction bookmarks and a 32-entry notification queue. Reconciliation compares saved activity with both bookmarks at startup and every 30 seconds. Transient failures leave the extraction bookmark in place and use per-source backoff from 5 seconds to 30 minutes with jitter. Invalid model output can receive two corrective retries, then the chunk is skipped with a diagnostic while its archived source remains available. |
+| Routine recall | `recall_memory` searches current memories lexically, with FTS5 BM25 ranking and stable time and ID tie-breaking. It can filter by topic, defaults to five facts and accepts up to ten. The fact array is capped at 500 local-tokenizer tokens, or 1,800 bytes if tokenization is unavailable. Raw source search can supplement the results or provide evidence when there is no fact match. Source matches and exact-reference results have their own bounds. |
 | Exact recall | `topic:<key>` opens version history, `node:<id>` opens a branch, and an exact source reference opens the indexed message or tool result. The main harness can follow references passed through STM or ask for lexical recall directly. |
 | Condensed detail | After 90 days, routine fact search omits optional hidden detail from dated results. The current statement remains recallable, and history, evidence, and sources stay available in the Explorer. |
 | Upgrade and clear | Older facts remain browsable after upgrading, while ordinary recall excludes legacy facts without a clock key. Available saved sources can be reprocessed into topics. Clearing LTM deletes the derived database records and advances both bookmarks to the end of readable saved chats and runs so the same history stays cleared. |
 
-LTM data is VM-wide and can surface across chats. The indexed archive can contain saved message text, tool arguments, and tool results. The memory prompts treat these as historical evidence. Memory Explorer’s **Memory logs** can include model input and output payloads, so treat its exported data as private. [Recall tool](../src/tools/mod.rs) · [Storage and clear behavior](../src/memory/long_term.rs) · [Schema and design notes](ltm-design.md)
+Extraction allows up to **896 output tokens** and budgets its input against the shared model’s **4,096-token context**. The guest stores the model weights under `/var/lib/pluto/memory`. [Worker and store](../src/memory/long_term.rs) · [Recall tool](../src/tools/mod.rs)
+
+### Database schema
+
+| Stored data | Role |
+| --- | --- |
+| `ltm_sources` and `ltm_source_fts` | Indexed original messages and tool results, with source references, timestamps, and tool metadata. |
+| `ltm_facts` and `ltm_fts` | Durable facts and topic versions, including stage, current status, supersession, and exact evidence excerpts. Schema version 6 adds consolidation depth, parent fact IDs, and a pending-consolidation timestamp. |
+| `ltm_fact_sources` and `ltm_nodes` | Link facts to indexed sources and represent the browsable source and detail hierarchy. |
+| `ltm_source_bookmarks` and `ltm_bookmarks` | Track archiving and extraction independently. Message indexes are zero-based. A bookmark of `N` covers the range `[0, N)`. |
+
+The migration code defines the schema. The same source contains tests for topic versioning, archive-only records, and evidence retention. The consolidation tests cover parent links and exact quotations. [Schema and LTM tests](../src/memory/long_term.rs) · [Consolidation tests](../src/memory/long_term/consolidation.rs)
+
+### Privacy and lifecycle
+
+LTM data is VM-wide and can surface across chats. The private state directory holds the database and SQLite sidecars. The indexed archive can contain saved message text, tool arguments, and tool results. The memory prompts treat these as untrusted evidence. Evidence validation and checks for credential-like facts govern what becomes durable memory. The original source archive retains its recorded text. Memory logs can include model input and output payloads, so treat exported data as private.
+
+Disabling LTM pauses extraction and main-model recall. The database remains available in Memory Explorer. Clearing LTM preserves the original chat and run files in their normal stores. When changing these paths, use a disposable VM to verify restart and queue recovery, clearing, and model latency. [Settings API](api.md#requests) · [VM checks](deployment.md#verify)
 
 ### Memory Explorer
 

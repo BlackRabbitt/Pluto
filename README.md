@@ -18,4 +18,4 @@ The default VM has no host mounts. Local commands and local MCP servers run as a
 | Understand execution, state, and memory | [Architecture](docs/architecture.md) |
 | Change code or run checks | [Development](DEVELOPMENT.md) |
 
-The planned browser interface will run inside the guest and provide network access to configuration, chat, background jobs, and schedules. The temporary Desktop development client uses the same host CLI.
+Run [`plutovm web-ui`](docs/deployment.md#pluto-web) to open the guest's browser interface. Chat, tool approvals, jobs and schedules, settings, Memory Explorer, and live VM CPU/RAM/storage are available on desktop and phone. For private HTTPS access away from home, use Tailscale Serve on the Mac; Pluto does not open a LAN or internet listener.

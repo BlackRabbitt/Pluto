@@ -1,4 +1,5 @@
 mod memory_http;
+mod web_http;
 
 use crate::jobs::{Job, Jobs};
 use crate::schedules::Schedules;
@@ -23,7 +24,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
     io,
-    os::unix::process::CommandExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -138,15 +139,15 @@ pub fn submit_scheduled_goal(
         })
 }
 
-pub fn serve(state: PathBuf, socket: PathBuf) -> Result<()> {
+pub fn serve(state: PathBuf, socket: PathBuf, web: Option<PathBuf>) -> Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?
-        .block_on(serve_api(state, socket))
+        .block_on(serve_api(state, socket, web))
 }
 
-async fn serve_api(state: PathBuf, socket: PathBuf) -> Result<()> {
+async fn serve_api(state: PathBuf, socket: PathBuf, web: Option<PathBuf>) -> Result<()> {
     fs::create_dir_all(&state)?;
     let lock = File::options()
         .write(true)
@@ -167,25 +168,12 @@ async fn serve_api(state: PathBuf, socket: PathBuf) -> Result<()> {
         }
         Err(error)
     })?;
-    let log = diagnostics::start(state.join("diagnostics.jsonl"))?;
-    let ltm_log = diagnostics::start(state.join("ltm-calls.jsonl"))?;
-    let inference = Arc::new(InferenceCoordinator::new());
-    let settings = state.join("tools.toml");
-    let service = Arc::new(Service {
-        short_term: MemoryHarness::start(settings.clone(), inference.clone())?,
-        long_term: Arc::new(LtmHarness::start(settings.clone(), inference, ltm_log)?),
-        settings,
-        jobs: Jobs::open(state.join("autopilot"))?,
-        schedules: Schedules::default(),
-        cooldowns: ModelCooldowns::default(),
-        conversation: Mutex::new(()),
-        log,
-        diagnostic_capture_disabled: Mutex::new(Default::default()),
-    });
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    let service = Arc::new(Service::open(&state)?);
     memory_http::start(state, service.long_term.clone(), service.log.clone()).await;
-    for _ in 0..GOAL_WORKERS {
-        tokio::spawn(Arc::clone(&service).goal_worker());
-    }
+    let web = web.unwrap_or_else(|| socket.with_extension("web.sock"));
+    web_http::start(Arc::clone(&service), &web).await;
+    service.start_goal_workers();
     let connections = Arc::new(tokio::sync::Semaphore::new(8));
     loop {
         let (stream, _) = listener.accept().await?;
@@ -225,6 +213,30 @@ fn chat_summaries(entries: Vec<ChatEntry>) -> Vec<ChatSummary> {
 }
 
 impl Service {
+    fn open(state: &Path) -> Result<Self> {
+        let log = diagnostics::start(state.join("diagnostics.jsonl"))?;
+        let ltm_log = diagnostics::start(state.join("ltm-calls.jsonl"))?;
+        let inference = Arc::new(InferenceCoordinator::new());
+        let settings = state.join("tools.toml");
+        Ok(Self {
+            short_term: MemoryHarness::start(settings.clone(), inference.clone())?,
+            long_term: Arc::new(LtmHarness::start(settings.clone(), inference, ltm_log)?),
+            settings,
+            jobs: Jobs::open(state.join("autopilot"))?,
+            schedules: Schedules::default(),
+            cooldowns: ModelCooldowns::default(),
+            conversation: Mutex::new(()),
+            log,
+            diagnostic_capture_disabled: Mutex::new(Default::default()),
+        })
+    }
+
+    fn start_goal_workers(self: &Arc<Self>) {
+        for _ in 0..GOAL_WORKERS {
+            tokio::spawn(Arc::clone(self).goal_worker());
+        }
+    }
+
     async fn goal_worker(self: Arc<Self>) {
         loop {
             match self.jobs.claim() {
@@ -324,14 +336,22 @@ impl Service {
     async fn handle(&self, stream: UnixStream) {
         let (input, mut output) = stream.into_split();
         let mut input = BufReader::new(input);
-        let result = self.session(&mut input, &mut output).await;
+        self.handle_io(&mut input, &mut output).await;
+    }
+
+    async fn handle_io(
+        &self,
+        input: &mut (impl AsyncBufRead + Unpin),
+        output: &mut (impl AsyncWrite + Unpin),
+    ) {
+        let result = self.session(input, output).await;
         let response = match result {
             Ok(()) => Response::Complete,
             Err(error) => Response::Error {
                 message: format!("{error:#}"),
             },
         };
-        let _ = write_message(&mut output, &response).await;
+        let _ = write_message(output, &response).await;
     }
 
     async fn session(
@@ -602,6 +622,7 @@ impl Service {
                         provider,
                         context_window,
                         thinking,
+                        model: (!model.is_empty()).then(|| model.to_owned()),
                     },
                 )
                 .await;
@@ -988,9 +1009,17 @@ impl Service {
                         update: None,
                         activity: Some(ChatActivityUpdate::ToolResult { result }),
                     },
-                    Event::Usage { tokens, .. } => Response::Status {
+                    Event::Usage {
+                        connection,
+                        model,
+                        tokens,
+                    } => Response::Status {
                         message: String::new(),
-                        update: Some(ChatUpdate::Usage { tokens }),
+                        update: Some(ChatUpdate::Usage {
+                            tokens,
+                            model: Some(model),
+                            provider: Some(connection.provider),
+                        }),
                         activity: None,
                     },
                     Event::ModelSwitched {
@@ -1006,6 +1035,7 @@ impl Service {
                         update: Some(ChatUpdate::ModelSwitch {
                             provider,
                             context_window,
+                            model: Some(model),
                         }),
                     },
                     Event::Warning(message) => Response::Warning {

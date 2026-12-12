@@ -208,6 +208,8 @@ pub enum Response {
         provider: Option<Provider>,
         context_window: Option<u64>,
         thinking: std::result::Result<Vec<ThinkingLevel>, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     SavedApprovals {
         rules: Vec<ApprovalRule>,
@@ -356,10 +358,16 @@ pub enum ChatUpdate {
     },
     Usage {
         tokens: Option<TokenUsage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<Provider>,
     },
     ModelSwitch {
         provider: Provider,
         context_window: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
 }
 
@@ -397,6 +405,31 @@ pub async fn write_message(
 mod tests {
     use super::*;
     use crate::history::{ToolRun, ToolRunStatus};
+
+    #[test]
+    fn chat_usage_keeps_optional_model_details_on_the_wire() -> Result<()> {
+        let legacy = serde_json::json!({"kind":"usage","tokens":{"input":10,"output":2}});
+        let update: ChatUpdate = serde_json::from_value(legacy.clone())?;
+        assert_eq!(serde_json::to_value(update)?, legacy);
+
+        let status = Response::Status {
+            message: String::new(),
+            update: Some(ChatUpdate::Usage {
+                tokens: Some(TokenUsage {
+                    input: 10,
+                    output: 2,
+                }),
+                model: Some("example".into()),
+                provider: Some(Provider::LlamaCpp),
+            }),
+            activity: None,
+        };
+        let status: Response = serde_json::from_slice(&serde_json::to_vec(&status)?)?;
+        let wire = serde_json::to_value(status)?;
+        assert_eq!(wire["update"]["model"], "example");
+        assert_eq!(wire["update"]["provider"], "llama_cpp");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn history_response_preserves_tool_runs() -> Result<()> {

@@ -13,7 +13,7 @@ pub fn run(executable: &OsStr, args: &[OsString]) -> Result<()> {
     let mut child = Command::new(executable)
         .args(args)
         .env_clear()
-        .env("HOME", super::vm::VM_WORKSPACE)
+        .env("HOME", super::service::VM_WORKSPACE)
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .stdin(Stdio::null())
         .process_group(0)

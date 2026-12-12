@@ -5,7 +5,7 @@ Pluto is a local-first virtual assistant. It runs in an Alpine Linux VM on your 
 ## Get started
 
 1. On an Apple Silicon Mac with Lima installed, [install the host CLI](docs/deployment.md#install-the-host-cli) with `./install.sh`.
-2. Run `pluto create pluto` to provision the guest.
+2. Run `plutovm create pluto` to provision the guest.
 3. [Connect and configure a model](docs/deployment.md#connect-a-model).
 4. [Start a chat from Terminal](docs/api.md#start-a-chat).
 

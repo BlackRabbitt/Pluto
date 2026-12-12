@@ -1,4 +1,4 @@
-use crate::vm_jobs::Jobs;
+use crate::jobs::Jobs;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc, Weekday};
 use chrono_tz::Tz;

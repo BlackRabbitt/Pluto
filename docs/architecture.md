@@ -1,15 +1,15 @@
 # Pluto architecture
 
-[Sandbox](#sandbox) · [Memory harness](#memory-harness) · [LTM design and implementation](ltm-design.md) · [Complete system](#system-diagram)
+[Sandbox](#sandbox) · [STM](#stm) · [LTM](#ltm) · [Memory circle](#memory-circle)
 
-Pluto runs inside a Linux VM with optional short-term memory (STM) and persistent long-term memory (LTM).
+Pluto runs the assistant in a Linux VM. On the host, `plutovm` manages the VM and relays API requests over SSH. In the guest, `pluto` runs the main harness and the optional memory harnesses.
 
 ## Sandbox
 
 ```mermaid
 flowchart TB
     subgraph Host["Host · macOS on Apple Silicon"]
-        Cli["Terminal · Pluto VM CLI"]
+        Cli["Host CLI · plutovm"]
         Lima["Lima VZ · VM lifecycle and SSH"]
         Cli --> Lima
     end
@@ -33,11 +33,11 @@ flowchart TB
 | Layer or profile | Execution and access |
 | --- | --- |
 | **Host CLI** | The VM CLI uses Lima SSH to reach the guest's private Unix socket. The service runs the chat and tool loop inside the guest. |
-| **`root`** | OpenRC supervises the Pluto service and BusyBox cron. The installer provisions accounts and grants scoped operations for crontab changes, tools, and the optional STM runtime package install. |
-| **`pluto-api`** | Owns service state and the API socket. Runs foreground chat, goal workers, and the optional memory worker. The managed STM server also runs under this account. |
+| **`root`** | OpenRC supervises the Pluto service and BusyBox cron. The installer provisions accounts and grants scoped operations for crontab changes, tools, and installation of the shared memory runtime. |
+| **`pluto-api`** | Owns service state and the API socket. Runs foreground chat, goal workers, and the optional STM and LTM workers. The managed memory model also runs under this account. |
 | **`pluto-tool`** | Runs local commands and stdio MCP servers in the guest workspace. The launcher supplies a clean environment. |
 
-The VM template uses **plain mode**, an empty host-mount list, disabled host-loopback access, and no built-in containers. The guest has outbound networking. A main model on the Mac can be reached through an explicitly configured model tunnel. The STM endpoint is guest-local. [Lima template](../vm/lima.yaml) · [VM provisioning](../vm/setup-vm.sh)
+The VM template uses **plain mode**, an empty host-mount list, disabled host-loopback access, and no built-in containers. The guest has outbound networking. A main model on the Mac can be reached through an explicitly configured model tunnel. The memory model and Memory Explorer listen on guest loopback. [Lima template](../vm/lima.yaml) · [VM provisioning](../vm/setup-vm.sh)
 
 ### CPU, RAM, and disk
 
@@ -48,126 +48,103 @@ The VM template uses **plain mode**, an empty host-mount list, disabled host-loo
 | **STM and LTM inference** | **LFM2.5-1.2B-Instruct QAD Q4_0**, ~696 MB on guest disk, served by `llama.cpp` on CPU at **`127.0.0.1:18092`**. One inference thread, one batch thread, one slot, **4,096 tokens** of context, and prompt caching disabled. |
 | **Main model** | Runs at the configured endpoint. Its compute and memory depend on where that endpoint runs. |
 
-The 1.2B model requires at least **2 GiB configured VM RAM**. [Build command](../vm/pluto)
+The 1.2B model requires at least **2 GiB configured VM RAM**. [Build command](../vm/plutovm)
 
-## Memory harness
-
-One VM has **one rolling STM summary and one bookmark per contributing chat**. The Rust worker runs in the background inside the Pluto service. A separate guest-local `llama.cpp` process generates summary proposals. The Rust worker is the sole publisher of summaries and bookmarks. The chat handler supplies the main model with read-only historical context and tells it that memory updates happen in the background.
-
-```mermaid
-flowchart LR
-    subgraph Foreground["Foreground · VM chat handler"]
-        Save["Save completed turn or goal outcome"]
-        Prompt["Build next chat or goal prompt"]
-    end
-    Transcript[("VM disk · ChatHistory or GoalRun")]
-    subgraph Background["Background · one Rust writer"]
-        Queue["Bounded Tokio queue · Job"]
-        Merge["Render saved events and validate proposal"]
-        Shared[("RAM · SharedSnapshot<br/>Summary + A:42, B:12")]
-        Queue --> Merge --> Shared
-        Shared -->|"Previous summary and source bookmark"| Merge
-    end
-    Local["Separate guest process · llama.cpp"]
-    Diag["VM chat Diagnostics"]
-
-    Save --> Transcript
-    Save -->|"Enqueue chat reference and saved sequence"| Queue
-    Transcript -->|"Read raw source messages and tool results"| Merge
-    Merge <-->|"Previous summary and events / proposed summary"| Local
-    Shared -->|"Read shared summary and active chat bookmark"| Prompt
-    Transcript -->|"Active chat history or saved goal prompt"| Prompt
-    Shared -->|"Live summary and bookmark map"| Diag
-    Merge -->|"Update events"| Diag
-    Prompt -->|"Context decision"| Diag
-```
-
-| Data type | Owner and location | Shape and use |
-| --- | --- | --- |
-| `ChatHistory` | Chat handler · guest disk | Ordered role/text pairs, optional timestamps, and recorded `ToolRun` values indexed by the initiating user message. Both paths can load it. |
-| Memory queue job | Chat or goal runner → memory worker · RAM | Source ID, saved chat or run path, target sequence, enqueue time, and trace reference. The bounded queue has eight slots. |
-| Model input | Memory worker · temporary RAM | Previous summary, up to two preceding messages, and the next batch with bounded recent tool-result excerpts. Routine successful terminal runs stay in the transcript. |
-| `SharedSnapshot` | Memory worker publishes · RAM | `text: String`, rendered prompt text, its local token count, and `through_seq_by_chat: BTreeMap<String, usize>`. One immutable snapshot is published through `Arc<Mutex<Arc<SharedSnapshot>>>`. |
-| `MemoryDiagnostics` | VM API → client | Server status plus the current shared summary and bookmarks. The rotating JSONL event log records queue status, timings, token counts, failures, and use of STM. |
-
-### Update and prompt handoff
-
-The queue carries a saved chat or goal-run reference and the latest sequence. Manual and scheduled goals read the shared snapshot before execution. When a goal finishes, the service persists its outcome and recorded tool activity, then queues that saved run for STM processing under `job-<run-id>`. That ID is stable when the user continues the run in chat. Separate scheduled occurrences have separate run IDs and bookmarks; they still read and contribute to the same shared summary. The worker supplies the memory model with the previous summary, up to two already-covered messages for context, and the next batch. It separates selected tool results from the new conversation and keeps successful terminal runs in the transcript. The prompt asks the STM model to preserve the trigger and corrected value as a future rule. The worker checks the result before publishing. Failed updates leave the last snapshot available for replay from its bookmark.
-
-**Example.** A published snapshot covers chat A through 42 and chat B through 12. B's message 13 is sent with the shared summary and B's raw message 13. When the worker finishes A's events 43–45, it publishes updated text and bookmarks **A:45, B:12** together. B can use that text on its next turn and still reads its own raw suffix from 13. A new chat can read the shared summary with bookmark zero.
-
-The worker processes up to three saved messages per batch. It allows **1,638 input tokens** including framing and **896 output tokens**, with a prompt target of up to **200 words**. The main prompt has a fixed **1,000-token STM budget**, measured with the local STM tokenizer when the snapshot is published. If the summary is unavailable or exceeds its allowance, the foreground uses saved history. The bookmark map stays internal. Each bookmark measures processing progress within its source chat. Summary text can still omit or misstate a fact.
-
-### Lifecycle and diagnostics
-
-STM and LTM are off by default. Enabling either provisions the guest-local model runtime when needed. A service or VM restart clears the STM summary and bookmarks; LTM facts and bookmarks persist in SQLite. LTM can be cleared from VM settings without reindexing old transcripts. See the [LTM design and implementation](ltm-design.md). [STM worker](../src/vm_memory.rs) · [LTM store and worker](../src/vm_ltm.rs) · [Setup and diagnostics](deployment.md#short-term-memory)
-
-The diagnostics API returns the live summary, server status, and bookmark map. The VM log records whether a later turn used the published summary. [Memory diagnostics](deployment.md#memory-diagnostics)
-
-## System diagram
-
-```mermaid
-flowchart TB
-    Cli["Mac · Pluto VM CLI"]
-    Main["Configured main model<br/>Local or OpenAI-compatible profile"]
-    Remote["Remote HTTP MCP servers"]
-
-    subgraph VM["Lima VZ guest · Alpine ARM64"]
-        Cron["root · OpenRC and BusyBox cron"]
-        subgraph Service["pluto-api · Rust VM service"]
-            Api["Private Unix socket · typed API"]
-            Live["Foreground chat handler"]
-            Goals["Background goal workers"]
-            Agent["Shared model and tool loop"]
-            Memory["Background STM worker"]
-            Skills["Skill registry and MCP discovery"]
-        end
-        subgraph Disk["Guest disk"]
-            State[("Settings, transcripts, jobs, diagnostics")]
-            Models[("Verified GGUF weights")]
-            Workspace[("Tool workspace")]
-        end
-        Llama["pluto-api · separate llama.cpp process"]
-        Tools["pluto-tool · terminal and stdio MCP"]
-
-        Cron -->|"Starts service and submits due goals"| Api
-        Api -->|"Chat requests"| Live
-        Api <-->|"Settings and diagnostics"| State
-        Api -->|"Submit or query goal"| Goals
-        Live <-->|"Live turn"| Agent
-        Goals <-->|"Goal execution"| Agent
-        Live -->|"Saved range"| Memory
-        Goals <-->|"Read STM and enqueue persisted outcome"| Memory
-        Memory -->|"Shared summary and bookmark for a later turn"| Live
-        Live <--> State
-        Goals <--> State
-        State -->|"Read saved transcript"| Memory
-        Memory -->|"Write diagnostic events"| State
-        Memory <--> Llama
-        Models --> Llama
-        Agent <--> Skills
-        Agent -->|"Scoped execution"| Tools
-        Tools <--> Workspace
-    end
-
-    Cli <-->|"Lima SSH · Request / Response JSON"| Api
-    Agent <-->|"Messages, model replies, and tool calls"| Main
-    Skills <-->|"Discovery and remote calls"| Remote
-```
+### Main and memory harnesses
 
 | Interface | Data and ownership |
 | --- | --- |
-| Host CLI ↔ VM | Rust `Request` and `Response` enums serialized as newline-delimited JSON. The CLI relays API requests and events over SSH. |
-| VM settings → main model | `ModelSettings` selects `LocalOnly` or `OpenAiCompatible`. Each `ModelProfile` holds the provider configuration, URL, model name, token environment reference, and context limit. |
-| API or cron → goal worker | Saved goals and `GoalRun` state live on VM disk. Recurring and one-time schedules submit runs through the service. Goals reuse the model and tool loop. |
-| Agent → tools | Selected or discovered schemas, tool calls, results, and approval decisions. Local subprocesses run as `pluto-tool`. |
+| Host CLI ↔ VM | Rust `Request` and `Response` enums serialized as newline-delimited JSON over SSH to the private Unix socket. |
+| Main harness ↔ configured model | Each chat or goal turn builds a prompt, calls the configured model, handles tool calls and approvals, and saves the outcome. The main model can run locally or at a hosted endpoint. |
+| API or cron → goal worker | Manual, one-time, and recurring submissions use the same job store and turn loop. Saved goals and run outcomes persist on the guest disk. |
+| Main harness ↔ tools | Local commands and stdio MCP servers run as `pluto-tool`. The service connects to configured remote HTTP MCP servers. The turn can discover skill instructions or tool schemas on demand. |
+| Saved activity → memory harnesses | Optional background workers read saved messages and tool results. The main harness can receive the published STM snapshot and call `recall_memory` to look up LTM. |
 
-### What the model can call
+STM and LTM start disabled and can be enabled separately. Enabling either provisions the same guest-local model runtime. The workers share one inference permit, and LTM yields when STM is waiting for it. [Main harness](../src/agent.rs) · [Inference coordinator](../src/memory/inference.rs) · [Guest API](api.md)
 
-| Capability | Initial request | On demand |
-| --- | --- | --- |
-| Local commands | `terminal`. | Terminal commands run installed executables under the guest tool account. |
-| Skills | `find_skills` and `load_skill` when skills are registered. Selected skills are preloaded. | `find_skills` returns up to three matches. `load_skill` supplies the selected instructions. |
-| MCP | Selected schemas are included immediately. Without a selection, initial schemas are included when the catalog fits the three-tool and 8 KiB limits. | `find_tools` can expose the matching schema on the next model request. |
+<a id="memory-harness"></a>
 
-Pluto builds in-memory BM25 indexes for skill and MCP discovery at turn startup and reuses them during the turn. [API types](../src/api.rs) · [Goal jobs and schedules](api.md#background-jobs)
+## STM
+
+One VM has **one rolling short-term summary and one bookmark per contributing chat or goal run**. The STM worker keeps the published snapshot in RAM. The main harness reads that snapshot when building a turn and can proceed while memory inference runs in the background.
+
+```mermaid
+flowchart LR
+    Save["Save chat turn or goal outcome"] --> Disk[("Guest disk · saved messages and tool results")]
+    Save --> Queue["Bounded queue · source and target sequence"]
+    Queue --> Worker["STM worker · one writer"]
+    Disk --> Worker
+    LTM[("SQLite · related durable memories")] -->|"Optional lexical lookup"| Worker
+    Worker <-->|"Summary proposal"| Model["Guest-local memory model"]
+    Worker --> Snapshot[("RAM · summary and per-source bookmarks")]
+    Snapshot -->|"Previous summary and bookmark"| Worker
+    Snapshot -->|"Published summary and recall references"| Prompt["Next main-model prompt"]
+    Disk -->|"Raw messages after the active bookmark"| Prompt
+```
+
+| Data | Ownership and use |
+| --- | --- |
+| Queue entry | Holds a source reference, saved sequence, and trace reference. The queue holds eight entries. Saved chat history lets a later notification catch up if the queue was full. |
+| Goal transcript | A completed run contributes under `job-<run-id>`. Continuing that run in Chat uses the same ID and can read the existing STM bookmark. |
+| Summary input | The previous summary, up to two already-covered messages, and up to three new messages with selected tool-result excerpts. With LTM enabled, STM can fetch up to five related durable memories and retain exact recall references. |
+| Published snapshot | One immutable update contains the summary, rendered token count, and per-source bookmarks. A failed update leaves the last snapshot available. |
+| Foreground context | The summary and the unprocessed suffix of the active conversation. An absent, over-budget, or otherwise unusable snapshot causes the turn to use saved history. |
+
+**Example.** A snapshot covers chat A through 42 and chat B through 12. B can use the shared summary plus its raw messages from 13 onward. If the worker processes A’s next three messages, it publishes updated text and bookmarks **A:45, B:12** together. A new chat can read the shared summary with bookmark zero.
+
+The worker budgets **1,638 input tokens** and **896 output tokens** per summary request, with a prompt target of up to **200 words**. The rendered snapshot has a **1,000-token foreground allowance**, measured with the local memory tokenizer. Restarting Pluto or disabling STM clears that snapshot. The saved source transcripts remain on disk. [STM worker](../src/memory/short_term.rs) · [Memory diagnostics](deployment.md#memory-diagnostics)
+
+## LTM
+
+Long-term memory persists in `/var/lib/pluto/ltm_store.sqlite`. It keeps **source records, evidence-linked topic versions, and connections between memories**. LTM uses its own worker, queue, and durable bookmarks. It can index saved conversations while STM is disabled. [LTM worker and store](../src/memory/long_term.rs)
+
+### Memory circle
+
+**Read the circle from the outside inward.** Memory Explorer calls this view the **memory clock**. The outer ring opens the archive. Topic sectors bring the relevant events together, and inward bands show a topic’s development and deeper connections.
+
+| Part of the circle | What it shows |
+| --- | --- |
+| Outer ring | The complete **indexed source archive** of saved messages and tool results, including records that produced no durable fact. Select it to browse the original records newest first. |
+| Angle around the circle | The browser places related topics near each other using words in the topic keys and labels, with extra weight for saved connections. The angle represents topic relatedness. Dates and times appear in the detail view. |
+| Topic bands | Past versions and retained detail sit between the archive and the current milestone. **Intent**, **progress**, and **outcome** move inward as a topic develops. **Standing** memories, such as durable preferences, use the same inner position as outcomes. |
+| Deeper connections | Gold arcs represent supported relationships or ordered timelines built from two parent memories. The connection keeps both parents and their original source links. |
+
+**Example.** “I want to buy a TV,” “I found a Sony TV for review,” and “I bought the Sony TV” become intent, progress, and outcome on one topic. Routine recall can return the purchase as the current outcome. Opening the sector still shows the earlier decisions and the original messages supporting them. [Topic history test](../src/memory/long_term.rs) · [Circle rendering](../src/memory/ui/explorer.html)
+
+```mermaid
+flowchart LR
+    Saved["Saved chat or goal run"] --> Archive[("Outer ring · indexed originals")]
+    Archive --> Extract["Source chunks and original evidence"]
+    Extract --> Check["Resolve milestone or verify proposed fact"]
+    Check -->|"Accepted"| Topic[("Topic sector · current milestone and prior versions")]
+    Topic --> Consolidate["Check a connection between two parent memories"]
+    Consolidate -->|"Supported relationship or timeline"| Inner[("Inner arc · deeper connection")]
+    Topic --> Recall["Recall current memory or inspect its history"]
+    Inner --> Recall
+    Recall -->|"Follow evidence links"| Archive
+```
+
+### From source to topic
+
+1. **Archive the source.** The worker reads saved active and archived chats and completed goal runs. It indexes messages and recorded tool results with stable source references such as `<chat-id>:message:<sequence>` and `<chat-id>:tool:<call-id>`. The archive can advance independently of fact extraction.
+2. **Prepare evidence.** Extraction batches cover up to three saved messages. Long sources are split into bounded chunks with overlap. Tool and skill discovery results, memory recall results, and successful terminal acknowledgments without output stay in the archive and skip extraction.
+3. **Propose and verify.** An explicit purchase milestone can be resolved from user wording and surrounding conversation. For other chunks, the model proposes durable facts from the active passage and nearby or lexically related archived passages. Each proposed fact cites the active passage and up to two supporting passages. Pluto resolves the citations to original excerpts, then checks the model-generated claim for evidence and durability. New facts carry a compatibility value in the legacy confidence field.
+4. **Commit a version.** A newer fact updates the current state of its topic. Older arrivals remain in history. Shared evidence can reconnect a later milestone whose proposed topic key changed. Accepted facts, evidence links, and the extraction bookmark are committed together.
+5. **Consolidate independently.** A pending pass can pair the current fact with a related verified memory. The model proposes a deeper statement using evidence from both parents. A same-topic pair can fall back to an ordered timeline from the two verified statements. Temporary model failures defer consolidation while the saved topic stays available. [Extraction and topic updates](../src/memory/long_term.rs) · [Consolidation](../src/memory/long_term/consolidation.rs)
+
+### Storage, recovery, and recall
+
+| Component | Current behavior |
+| --- | --- |
+| SQLite and indexes | Bundled SQLite uses WAL and FTS5 for fact and source search. Schema version 6 adds consolidation depth, parent fact IDs, and a pending-consolidation timestamp. Topic versions and linked evidence remain inspectable. |
+| Durable progress | The worker keeps separate source and extraction bookmarks and a 32-entry notification queue. Startup and periodic reconciliation compare saved activity with the bookmarks. Transient errors use per-source backoff. Invalid model output can receive two corrective retries, then the chunk is skipped with a diagnostic while its archived source remains available. |
+| Routine recall | `recall_memory` searches current memories lexically, with FTS5 BM25 ranking. It defaults to five facts and accepts up to ten. The fact array is capped at 500 local-tokenizer tokens, or 1,800 bytes if tokenization is unavailable. Raw source search can supplement the results or provide evidence when there is no fact match. |
+| Exact recall | `topic:<key>` opens version history, `node:<id>` opens a branch, and an exact source reference opens the indexed message or tool result. The main harness can follow references passed through STM or ask for lexical recall directly. |
+| Condensed detail | After 90 days, routine fact search omits optional hidden detail from dated results. The current statement remains recallable, and history, evidence, and sources stay available in the Explorer. |
+| Upgrade and clear | Older facts remain browsable after upgrading, while ordinary recall excludes legacy facts without a clock key. Available saved sources can be reprocessed into topics. Clearing LTM deletes the derived database records and advances both bookmarks to the end of readable saved chats and runs so the same history stays cleared. |
+
+LTM data is VM-wide and can surface across chats. The indexed archive can contain saved message text, tool arguments, and tool results. The memory prompts treat these as historical evidence. Memory Explorer’s **Memory logs** can include model input and output payloads, so treat its exported data as private. [Recall tool](../src/tools/mod.rs) · [Storage and clear behavior](../src/memory/long_term.rs) · [Schema and design notes](ltm-design.md)
+
+### Memory Explorer
+
+The guest service embeds the browser pages and serves them on guest loopback at `127.0.0.1:18093`. On the host, run `plutovm memory-ui` and open `http://127.0.0.1:18093`. The UI shows the circle, searchable archive, evidence, version history, and LTM progress. Browsing and searching use the SQLite store. [Open Memory Explorer](deployment.md#memory-explorer) · [HTTP routes](../src/service/memory_http.rs)

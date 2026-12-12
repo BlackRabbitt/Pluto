@@ -1,6 +1,6 @@
-use crate::vm_jobs::Job as GoalJob;
+use crate::jobs::Job as GoalJob;
 use anyhow::{Context, Result, ensure};
-use pluto::vm_inference::{InferenceCoordinator, MEMORY_CONTEXT_TOKENS};
+use pluto::memory::inference::InferenceCoordinator;
 use pluto::{
     api::{MemoryDiagnostics, MemoryServerStatus, MemorySnapshot},
     diagnostics::Trace,
@@ -18,14 +18,12 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{
-    process::Child,
-    sync::{mpsc, watch},
-};
+use tokio::sync::{mpsc, watch};
 
-const SETUP: &str = "/usr/local/libexec/pluto-setup-memory";
-const CHECKPOINT: &str = "/var/lib/pluto/memory/LFM2.5-1.2B-Instruct-QAD-Q4_0.gguf";
-const ENDPOINT: &str = "http://127.0.0.1:18092";
+#[path = "runtime.rs"]
+mod runtime;
+use runtime::{ENDPOINT, SETUP, ensure_runtime, runtime_ready};
+
 const INPUT_BUDGET: usize = 1_638; // 30% for memory and events, 10% for framing.
 const SUMMARY_BUDGET: usize = 896;
 const FOREGROUND_BUDGET_TOKENS: usize = 1_000;
@@ -315,110 +313,6 @@ fn record_update_failure(published: &PublishedSnapshot, job: &Job, error: &anyho
     }));
 }
 
-struct Starting<'a>(&'a AtomicBool);
-impl Drop for Starting<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
-    }
-}
-
-async fn runtime_ready(client: &reqwest::Client) -> bool {
-    client
-        .get(format!("{ENDPOINT}/health"))
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-        .is_ok_and(|response| response.status().is_success())
-}
-
-async fn ensure_runtime(
-    client: &reqwest::Client,
-    server: &mut Option<Child>,
-    starting: &AtomicBool,
-) -> Result<()> {
-    if let Some(child) = server
-        && child.try_wait()?.is_none()
-    {
-        return Ok(());
-    }
-    starting.store(true, Ordering::Relaxed);
-    let _starting = Starting(starting);
-    let status = tokio::time::timeout(
-        Duration::from_secs(1_200),
-        tokio::process::Command::new(SETUP)
-            .kill_on_drop(true)
-            .status(),
-    )
-    .await
-    .context("Timed out provisioning the memory model")?
-    .context("Could not run memory model setup")?;
-    ensure!(status.success(), "Memory model setup returned {status}");
-    ensure!(
-        tokio::net::TcpStream::connect("127.0.0.1:18092")
-            .await
-            .is_err(),
-        "The guest memory endpoint port is already in use"
-    );
-
-    let mut command = tokio::process::Command::new("/usr/bin/llama-server");
-    command
-        .args([
-            "-m",
-            CHECKPOINT,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "18092",
-            "-ngl",
-            "0",
-            "-t",
-            "1",
-            "-tb",
-            "1",
-            "-c",
-            &MEMORY_CONTEXT_TOKENS.to_string(),
-            "-np",
-            "1",
-            "--no-warmup",
-            "--no-context-shift",
-            "--cache-ram",
-            "0",
-        ])
-        .kill_on_drop(true);
-    #[cfg(target_os = "linux")]
-    {
-        let parent = std::process::id();
-        // Keep a server started by OpenRC's Pluto service from surviving a service restart.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::getppid() as u32 != parent {
-                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
-                }
-                Ok(())
-            });
-        }
-    }
-    let mut child = command.spawn().context("Could not start llama-server")?;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(status) = child.try_wait()? {
-                anyhow::bail!("llama-server exited during startup with {status}");
-            }
-            if runtime_ready(client).await {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .context("Timed out waiting for llama-server to load the memory model")??;
-    *server = Some(child);
-    Ok(())
-}
-
 fn get_snapshot(published: &PublishedSnapshot) -> Arc<SharedSnapshot> {
     published.lock().unwrap().clone()
 }
@@ -536,7 +430,7 @@ async fn process(
                         .parent()
                         .unwrap_or_else(|| Path::new("."))
                         .join("ltm_store.sqlite");
-                    match pluto::vm_ltm::search_durable(
+                    match pluto::memory::long_term::search_durable(
                         ltm_path,
                         current_query.chars().take(4_000).collect(),
                         5,

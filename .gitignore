@@ -1,3 +1,18 @@
+# OS metadata
 .DS_Store
+.AppleDouble
+._*
+Thumbs.db
+Desktop.ini
+
+# Editor and Python caches
+*.swp
+*.swo
+*~
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Build and local fixture output
 /target/
 /tests/test-notes/.notes.sqlite3*

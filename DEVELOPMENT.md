@@ -10,16 +10,25 @@
 
 | Task | Entry point | Focused check |
 | --- | --- | --- |
-| Chat prompt, clock, tool loop, and approvals | [agent.rs](src/agent.rs) · `chat` | `global_auto_approval_runs_and_tracks` |
+| Chat prompt, clock, and tool loop | [agent.rs](src/agent.rs) · `chat` | `global_auto_approval_runs_and_tracks` |
+| Saved tool approvals and request rules | [approvals.rs](src/tools/approvals.rs) · `ToolSet::approval` | `remembered_cli_approvals_match_only_the_saved_scope` |
 | Provider URLs, catalog, and thinking | [providers/mod.rs](src/providers/mod.rs) · `Connection` | `provider_metadata_controls_chat_reasoning` |
-| Model settings and fallback | [tools.rs](src/tools.rs) · `ModelSettings`, [model_fallback.rs](src/model_fallback.rs) · `FallbackSettings::pick` | `rate_limit_fallback_matches_metadata_and_reuses_tool_results` |
-| Configuration, skills, and local processes | [tools.rs](src/tools.rs) · `Config::load_from`, `ToolSet::call`, `run_process` | `pluto_loads_and_runs_the_test_notes_skill` |
-| MCP discovery and tool schemas | [tools.rs](src/tools.rs) · `Mcp::discover`, `ToolSet::definitions`, `find_tools` | `find_tools_exposes_fixture_schemas_on_demand` |
+| Model settings and migrations | [config.rs](src/tools/config.rs) · `Config::load_from` | `model_settings_migrate_legacy_profiles` |
+| Model fallback selection | [model_fallback.rs](src/model_fallback.rs) · `FallbackSettings::pick` | `rate_limit_fallback_matches_metadata_and_reuses_tool_results` |
+| Skill registration | [config.rs](src/tools/config.rs) · `Config::inspect_skill` | `skill_header_accepts_yaml_aliases_and_folded_descriptions` |
+| Tool dispatch and schemas | [tools/mod.rs](src/tools/mod.rs) · `ToolSet::call`, `ToolSet::definitions` | `pluto_loads_and_runs_the_test_notes_skill` |
+| MCP connections and discovery | [mcp.rs](src/tools/mcp.rs) · `Mcp::discover` | `chat_loads_skill_runs_cli_and_calls_both_mcp_transports` |
+| Skill and MCP search ranking | [search.rs](src/tools/search.rs) · `SearchStatistics::score` | `bm25_rewards_rare_terms_and_normalizes_document_length` |
 | Chat persistence and archives | [history.rs](src/history.rs) · `ChatStore` | `saves_reopens_and_updates_separate_chats` |
-| VM lifecycle and provisioning | [VM CLI](vm/pluto), [setup-vm.sh](vm/setup-vm.sh), [lima.yaml](vm/lima.yaml) | [VM smoke test](docs/deployment.md#verify) |
-| Socket protocol and VM settings | [api.rs](src/api.rs) · `Request`, `Response`, [vm.rs](src/vm.rs) · `Service::session` | [VM smoke test](docs/deployment.md#verify) |
-| Background runs and schedules | [vm_jobs.rs](src/vm_jobs.rs), [vm_schedules.rs](src/vm_schedules.rs) | `vm_jobs`, `vm_schedules`, and the [VM smoke test](docs/deployment.md#verify) |
-| STM and persistent LTM | [vm_memory.rs](src/vm_memory.rs), [vm_ltm.rs](src/vm_ltm.rs) | `vm_memory` and `vm_ltm` |
+| VM lifecycle and provisioning | [VM CLI](vm/plutovm), [setup-vm.sh](vm/setup-vm.sh), [lima.yaml](vm/lima.yaml) | [VM smoke test](docs/deployment.md#verify) |
+| Socket protocol and VM settings | [api.rs](src/api.rs) · `Request`, `Response`, [service.rs](src/service.rs) · `Service::session` | [VM smoke test](docs/deployment.md#verify) |
+| Background runs and schedules | [jobs.rs](src/jobs.rs), [schedules.rs](src/schedules.rs) | `jobs::tests`, `schedules::tests`, and the [VM smoke test](docs/deployment.md#verify) |
+| STM and persistent LTM | [short_term.rs](src/memory/short_term.rs), [long_term.rs](src/memory/long_term.rs) | `short_term::tests` and `memory::long_term` |
+| Memory model startup and inference | [runtime.rs](src/memory/runtime.rs) · `ensure_runtime`, [inference.rs](src/memory/inference.rs) · `InferenceCoordinator` | [VM smoke test](docs/deployment.md#verify) |
+| Terminal command execution | [terminal.rs](src/tools/terminal.rs) · `run_process` | `pluto_loads_and_runs_the_test_notes_skill` |
+| Guest tool subprocesses and cancellation | [tool_process.rs](src/tool_process.rs) · `run` | [VM smoke test](docs/deployment.md#verify) |
+| Memory Explorer HTTP routes | [memory_http.rs](src/service/memory_http.rs) · `handle_memory_explorer_request` | `memory_logs_read_rotated_entries_and_restrict_the_http_endpoint` |
+| Memory Explorer browser UI | [explorer.html](src/memory/ui/explorer.html), [logs.html](src/memory/ui/logs.html) | [Open Memory Explorer](docs/deployment.md#memory-explorer) |
 | Diagnostics | [diagnostics.rs](src/diagnostics.rs) · `Trace::record` | `background_writer_records_events` |
 | Operating docs and API examples | [deployment.md](docs/deployment.md), [api.md](docs/api.md) | Match commands to the CLI and request examples to the Rust types |
 
@@ -39,7 +48,7 @@ cargo fmt --check
 cargo build --locked
 cargo test --locked --quiet
 sh -n install.sh
-sh -n vm/pluto
+sh -n vm/plutovm
 ```
 
 [Provision and smoke-test a disposable VM](docs/deployment.md#verify).

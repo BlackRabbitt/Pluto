@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from fixture import Handler, tool_call
 
-VM = os.environ.get("PLUTO_CLI") or Path(__file__).resolve().parents[1] / "vm" / "pluto"
+VM = os.environ.get("PLUTO_CLI") or Path(__file__).resolve().parents[1] / "vm" / "plutovm"
 REPORT = "category,total\nbooks,25\n"
 PROMPT = "Summarize vm-smoke.csv and save vm-smoke-report.csv"
 ANSWER = "Saved vm-smoke-report.csv with a books total of 25."

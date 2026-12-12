@@ -1,4 +1,4 @@
-use crate::vm_inference::{InferenceCoordinator, MEMORY_CONTEXT_TOKENS};
+use crate::memory::inference::{InferenceCoordinator, MEMORY_CONTEXT_TOKENS};
 use crate::{
     api::{GoalRun, GoalRunState},
     diagnostics::{LogSender, Trace},

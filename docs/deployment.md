@@ -1,6 +1,6 @@
 # Deploy Pluto
 
-Install the host CLI from the repository root on an Apple Silicon Mac with Lima 2.3 or later. Once installed, run `pluto` from any directory. Pluto runs in an Alpine guest. The host CLI provisions the guest and connects over SSH. See [architecture](architecture.md#sandbox) for the VM, workspace, and service boundaries.
+Install the host CLI from the repository root on an Apple Silicon Mac with Lima 2.3 or later. Once installed, run `plutovm` from any directory. Pluto runs in an Alpine guest. The host CLI provisions the guest and connects over SSH. See [architecture](architecture.md#sandbox) for the VM, workspace, and service boundaries.
 
 [Install](#install-the-host-cli) · [Connect a model](#connect-a-model) · [Configure](#configure-from-terminal) · [Manage](#run-and-manage-a-vm) · [Verify](#verify) · [API](api.md)
 
@@ -13,18 +13,20 @@ From the repository root, run:
 ```sh
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
-pluto --help
+plutovm --help
 ```
 
-The installer links `~/.local/bin/pluto` to this checkout, so changes to the host CLI are available as soon as you update the checkout. Keep the checkout in place and add the PATH setting to your shell startup file. You can also pass a different bin directory to `./install.sh`.
+The installer links `~/.local/bin/plutovm` to this checkout, so changes to the host CLI are available as soon as you update the checkout. Keep the checkout in place and add the PATH setting to your shell startup file. You can also pass a different bin directory to `./install.sh`. The installer removes the old host link if it points to this checkout’s former CLI. Inside the VM, OpenRC continues to run `/usr/local/bin/pluto`.
+
+Run `plutovm` for the short command list. Use `plutovm help vm`, `plutovm help config`, `plutovm help files`, or `plutovm help advanced` for syntax and flags.
 
 ### Create the VM
 
 ```sh
-pluto create pluto
+plutovm create pluto
 ```
 
-Creation builds the guest binary in a separate Lima builder, provisions the runtime VM, and starts the Pluto service. Use `PLUTO_INSTANCE=NAME` for subsequent commands when you choose a VM name other than `pluto`. For an existing VM, [update the guest service](#update-pluto-vm) with `pluto install`.
+Creation builds the guest binary in a separate Lima builder, provisions the runtime VM, and starts the Pluto service. Use `PLUTO_INSTANCE=NAME` for subsequent commands when you choose a VM name other than `pluto`. For an existing VM, [update the guest service](#update-pluto-vm) with `plutovm install`.
 
 ### Connect a model
 
@@ -44,14 +46,14 @@ curl -fsS http://127.0.0.1:8080/v1/models
 Forward port 8080 from the VM to llama.cpp on your Mac. Leave this command running in the second terminal.
 
 ```sh
-pluto forward-model 8080
+plutovm forward-model 8080
 ```
 
 In a third terminal, [configure the model](#model-settings-in-toolstoml), then [send a chat request](api.md#start-a-chat).
 
 ## Other model options
 
-- **Ollama on the Mac.** Use `provider = "ollama"`, `url = "http://127.0.0.1:11434"`, and the exact name of a downloaded model, such as `qwen3:4b`. Run `pluto forward-model 11434`. [Ollama model page](https://ollama.com/library/qwen3:4b)
+- **Ollama on the Mac.** Use `provider = "ollama"`, `url = "http://127.0.0.1:11434"`, and the exact name of a downloaded model, such as `qwen3:4b`. Run `plutovm forward-model 11434`. [Ollama model page](https://ollama.com/library/qwen3:4b)
 - **Hosted model.** Set `mode = "open_ai_compatible"` and configure `[models.openai]` with the API URL, model name, and `token_env` if needed. [Set the variable in the VM service](#hosted-models-and-remote-mcp).
 
 ## Configure from Terminal
@@ -67,10 +69,10 @@ To install a dependency for a skill or local MCP server, [open a guest shell](#o
 If the model server runs on another machine on your LAN, use the SSH config
 Lima generates for the target VM. For a VM named `ltm` and a model server at
 `192.168.2.69:8080`, run these commands from the repository root on your Mac.
-If you still need to create the VM, run `pluto create ltm` first.
+If you still need to create the VM, run `plutovm create ltm` first.
 
 ```sh
-PLUTO_INSTANCE=ltm pluto start &&
+PLUTO_INSTANCE=ltm plutovm start &&
   ssh -F "${PLUTO_LIMA_HOME:-$HOME/.pluto-lima}/ltm/ssh.config" -S none -NT \
     -o ExitOnForwardFailure=yes \
     -R 127.0.0.1:8080:192.168.2.69:8080 \
@@ -97,7 +99,7 @@ url = "http://127.0.0.1:8080"
 name = "qwen3.5-27b"
 EOF
 
-pluto configure "$pluto_model_config"
+plutovm configure "$pluto_model_config"
 rm -f "$pluto_model_config"
 ```
 
@@ -109,7 +111,7 @@ For the OpenAI-compatible route, set `enabled = true` under `[model_fallbacks]`.
 
 ### Skills and MCP
 
-Use VM paths for registered skills and local MCP commands. To try the repo fixtures, follow the [file setup commands](#try-the-notes-skill-and-mcp-fixture), then merge these entries into the same TOML file before running `pluto configure` again.
+Use VM paths for registered skills and local MCP commands. To try the repo fixtures, follow the [file setup commands](#try-the-notes-skill-and-mcp-fixture), then merge these entries into the same TOML file before running `plutovm configure` again.
 
 ```toml
 [skills.test-notes]
@@ -122,7 +124,7 @@ command = "python3"
 args = ["/var/lib/pluto-workspace/pluto-demo-mcp.py", "stdio"]
 ```
 
-Save the merged TOML locally, then run `pluto configure PATH_TO_TOOLS_TOML`. Changes take effect on the next turn.
+Save the merged TOML locally, then run `plutovm configure PATH_TO_TOOLS_TOML`. Changes take effect on the next turn.
 
 ## Environment variables in Pluto VM
 
@@ -133,8 +135,8 @@ From the repository root on your Mac, replace `plutoVM` with your VM name. The d
 ```sh
 export PLUTO_INSTANCE=plutoVM
 export LIMA_HOME="${PLUTO_LIMA_HOME:-$HOME/.pluto-lima}"
-pluto start &&
-  pluto shell
+plutovm start &&
+  plutovm shell
 ```
 
 For commands you run yourself, export variables in this shell. To load them in future login shells, add the exports to your guest user's `~/.profile`.
@@ -145,7 +147,7 @@ From the repository root on your Mac, replace `plutoVM` with your running VM nam
 
 ```sh
 export PLUTO_INSTANCE=plutoVM
-printf '%s' "$MODEL_API_KEY" | pluto set-env MODEL_API_KEY
+printf '%s' "$MODEL_API_KEY" | plutovm set-env MODEL_API_KEY
 ```
 
 `set-env` reads a nonempty, single-line value from standard input, saves the export, and restarts the Pluto service. Run the same command with a new value to rotate the key. If the file already has a hand-written export for that variable, the managed export takes precedence.
@@ -188,16 +190,16 @@ These examples run the repo’s test tools with your configured model. Run the c
 ```sh
 export PLUTO_INSTANCE=plutoVM
 export LIMA_HOME="${PLUTO_LIMA_HOME:-$HOME/.pluto-lima}"
-pluto start
+plutovm start
 limactl shell --tty=false --workdir=/ "$PLUTO_INSTANCE" sudo -n apk add --no-progress python3
 ```
 
 Copy the fixtures into the VM and put the notes files at the paths the skill expects.
 
 ```sh
-pluto import tests/test-notes/SKILL.md pluto-demo-SKILL.md
-pluto import tests/test-notes/notes.py pluto-demo-notes.py
-pluto import tests/fixture.py pluto-demo-mcp.py
+plutovm import tests/test-notes/SKILL.md pluto-demo-SKILL.md
+plutovm import tests/test-notes/notes.py pluto-demo-notes.py
+plutovm import tests/fixture.py pluto-demo-mcp.py
 
 limactl shell --tty=false --workdir=/ "$PLUTO_INSTANCE" sudo -n -u pluto-tool -- sh -ec '
   cd /var/lib/pluto-workspace
@@ -219,18 +221,18 @@ Merge the skill and MCP entries from [Model settings in tools.toml](#model-setti
 Finish any active chat turn first. The update restarts the Pluto service and keeps the VM disk, workspace, conversation, and model settings. In a Git checkout with a tracking branch, this command fetches and installs the latest upstream source without changing your checkout.
 
 ```sh
-pluto install --latest
+plutovm install --latest
 ```
 
-To install the version in your current checkout or source archive, run `pluto install`. To install a Linux ARM64 binary you already built, run `pluto setup PATH_TO_BINARY`. If your model tunnel is closed, start it again.
+To install the version in your current checkout or source archive, run `plutovm install`. To install a Linux ARM64 binary you already built, run `plutovm setup PATH_TO_BINARY`. If your model tunnel is closed, start it again.
 
 ## Build manually from source
 
 Run these commands from the repository root on an Apple Silicon Mac with Lima installed. The build command uses the Lima builder, named `pluto-builder` by default, and writes an Alpine ARM64 executable to the path you give it.
 
 ```sh
-pluto build target/vm/pluto &&
-  pluto setup target/vm/pluto
+plutovm build target/vm/pluto &&
+  plutovm setup target/vm/pluto
 ```
 
 Run only the build command if you just need the binary. To update an existing runtime VM with the setup command, use the same Lima home and instance name. Set `PLUTO_BUILDER` to choose the separate build VM.
@@ -239,17 +241,17 @@ Run only the build command if you just need the binary. To update an existing ru
 
 | Task | Command |
 | --- | --- |
-| Start for file transfers or model forwarding | `pluto start` |
-| Set or update a [service environment variable](#hosted-models-and-remote-mcp) | `pluto set-env NAME < VALUE_FILE` |
-| Import a file as `sales.csv` in the VM | `pluto import sales.csv sales.csv` |
-| Export a report Pluto wrote | `pluto export report.csv > report.csv` |
-| Upload a whole folder to the VM workspace | `pluto import --folder HOST_FOLDER WORKSPACE_PATH` |
-| Upload a skill folder to `skills/SKILL_NAME` | `pluto import --skill HOST_FOLDER SKILL_NAME`, then register the guest path in `tools.toml` |
-| Download a workspace folder as a ZIP | `pluto export --folder WORKSPACE_PATH > HOST_ZIP` |
-| List VMs | `pluto list` |
-| Check VM status | `pluto status` |
-| Restart the VM | `pluto restart` |
-| Stop the VM | `pluto stop` |
+| Start for file transfers or model forwarding | `plutovm start` |
+| Set or update a [service environment variable](#hosted-models-and-remote-mcp) | `plutovm set-env NAME < VALUE_FILE` |
+| Import a file as `sales.csv` in the VM | `plutovm import sales.csv sales.csv` |
+| Export a report Pluto wrote | `plutovm export report.csv > report.csv` |
+| Upload a whole folder to the VM workspace | `plutovm import --folder HOST_FOLDER WORKSPACE_PATH` |
+| Upload a skill folder to `skills/SKILL_NAME` | `plutovm import --skill HOST_FOLDER SKILL_NAME`, then register the guest path in `tools.toml` |
+| Download a workspace folder as a ZIP | `plutovm export --folder WORKSPACE_PATH > HOST_ZIP` |
+| List VMs | `plutovm list` |
+| Check VM status | `plutovm status` |
+| Restart the VM | `plutovm restart` |
+| Stop the VM | `plutovm stop` |
 
 See [Copy whole folders between Mac and VM](#copy-whole-folders-between-mac-and-vm) for setup and examples.
 
@@ -257,10 +259,10 @@ Setup copies earlier OpenRC settings to `/etc/conf.d/pluto` if that file is abse
 
 ## Name or rename a VM
 
-From the repository root, run `pluto create plutoVM` for the defaults, or pass resource overrides. The CLI takes RAM and disk sizes in GiB.
+From the repository root, run `plutovm create plutoVM` for the defaults, or pass resource overrides. The CLI takes RAM and disk sizes in GiB.
 
 ```sh
-pluto create plutoVM --cpus=4 --memory=2 --disk=16
+plutovm create plutoVM --cpus=4 --memory=2 --disk=16
 ```
 
 The create command refuses an existing name. Each new instance gets its own disk, chat history, and model settings.
@@ -274,12 +276,12 @@ export LIMA_HOME="${PLUTO_LIMA_HOME:-$HOME/.pluto-lima}"
 limactl stop pluto &&
   limactl rename --tty=false pluto plutoVM &&
   export PLUTO_INSTANCE=plutoVM &&
-  pluto start
+  plutovm start
 ```
 
 Use `PLUTO_INSTANCE=plutoVM` for future CLI commands, including updates and model forwarding. [Lima rename reference](https://lima-vm.io/docs/reference/limactl_rename/)
 
-Keep `PLUTO_LIMA_HOME` the same to use the existing storage location. Set `PLUTO_BUILDER` to reuse a differently named builder with `pluto install` or `pluto build`. [VM defaults](../vm/lima.yaml)
+Keep `PLUTO_LIMA_HOME` the same to use the existing storage location. Set `PLUTO_BUILDER` to reuse a differently named builder with `plutovm install` or `plutovm build`. [VM defaults](../vm/lima.yaml)
 
 ## Files and diagnostics
 
@@ -307,8 +309,8 @@ Keep `PLUTO_LIMA_HOME` the same to use the existing storage location. Set `PLUTO
 | `/var/lib/pluto/service.log` | OpenRC service errors. |
 | `/usr/local/bin/pluto` | Installed Linux application binary. |
 | `/etc/init.d/pluto` | OpenRC startup script. |
-| `/etc/conf.d/pluto` | Service environment file. VM setup creates it with root ownership and mode `0600`. Update variables with [`pluto set-env`](#hosted-models-and-remote-mcp). |
-| `/run/pluto/api.sock` | Private Unix socket `pluto api` reaches over SSH. |
+| `/etc/conf.d/pluto` | Service environment file. VM setup creates it with root ownership and mode `0600`. Update variables with [`plutovm set-env`](#hosted-models-and-remote-mcp). |
+| `/run/pluto/api.sock` | Private Unix socket `plutovm api` reaches over SSH. |
 
 For startup problems, run `rc-service pluto status` as root inside the VM. For turn problems, check the diagnostics log.
 
@@ -321,8 +323,8 @@ Pluto VM uses 2 CPUs, 2 GiB RAM, and a sparse 4 GiB disk by default. It has outb
 Start the target VM. Paths can be relative to `/var/lib/pluto-workspace` or absolute within it. Import creates a new destination folder and preserves hidden files and symbolic links. Export writes a ZIP to the host. Use a fresh ZIP filename to preserve earlier downloads.
 
 ```sh
-pluto import --folder "$HOME/Documents/My Project" "projects/My Project"
-pluto export --folder "projects/My Project" > "$HOME/Downloads/my-project.zip"
+plutovm import --folder "$HOME/Documents/My Project" "projects/My Project"
+plutovm export --folder "projects/My Project" > "$HOME/Downloads/my-project.zip"
 unzip -l "$HOME/Downloads/my-project.zip"
 ```
 
@@ -334,9 +336,9 @@ The smoke test replaces the model configuration and imports files. Use a disposa
 
 ```sh
 export PLUTO_INSTANCE=pluto-smoke
-pluto install
+plutovm install
 python3 -B tests/vm_smoke.py
-pluto stop
+plutovm stop
 ```
 
 The fixture checks folder transfers, model settings, skill and MCP selection, tool accounts, context usage, approval decisions, cron submissions, and terminal child cancellation. A cold restart verifies the saved report, recent and archived chats, saved approvals, and stored background job results.
@@ -353,7 +355,7 @@ From the [guest shell](#open-a-shell-in-the-vm), check the memory model with `cu
 
 ## Memory Explorer
 
-Run `pluto memory-ui` to open an SSH tunnel to the guest's loopback web server. Open `http://127.0.0.1:18093` on the Mac. To use a different local port, pass it to the command. Keep the tunnel running while you browse.
+Run `plutovm memory-ui` to open an SSH tunnel to the guest's loopback web server. Open `http://127.0.0.1:18093` on the Mac. To use a different local port, pass it to the command. Keep the tunnel running while you browse.
 
 The explorer shows LTM topics, versions, and their source messages. It searches SQLite without a model call. **Memory logs** shows STM and LTM events from the current and previous diagnostics files, including recorded request and response bodies.
 

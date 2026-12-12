@@ -1,6 +1,6 @@
 # Pluto API
 
-`pluto api` relays newline-delimited JSON over SSH to the private Unix socket in the VM. Install the [host CLI](deployment.md#install-the-host-cli) before using the examples. Set `PLUTO_INSTANCE` to select a VM. Use one connection per request and send any approval replies on that connection.
+`plutovm api` relays newline-delimited JSON over SSH to the private Unix socket in the VM. Install the [host CLI](deployment.md#install-the-host-cli) before using the examples. Set `PLUTO_INSTANCE` to select a VM. Use one connection per request and send any approval replies on that connection.
 
 [Deploy and configure](deployment.md) · [Request and response types](../src/api.rs)
 
@@ -8,8 +8,8 @@
 
 ```sh
 export PLUTO_INSTANCE=pluto  # Change this if you installed a named VM
-pluto start
-printf '%s\n' '{"type":"history"}' | pluto api
+plutovm start
+printf '%s\n' '{"type":"history"}' | plutovm api
 ```
 
 A fresh VM returns an empty history. Send a message with `chat_id` set to `null` to start a new chat.
@@ -18,7 +18,7 @@ A fresh VM returns an empty history. Send a message with `chat_id` set to `null`
 {
   printf '%s\n' '{"type":"send_chat","chat_id":null,"prompt":"Run pwd using the terminal tool and tell me the working directory."}'
   cat
-} | pluto api
+} | plutovm api
 ```
 
 `cat` keeps the input open so you can answer an approval in the same terminal. With auto-approval or a matching saved approval, the tool can run without a prompt.
@@ -40,7 +40,7 @@ Use the returned `chat_id` in the next `send_chat` to continue the conversation.
 List the skills and MCP tools registered in this VM.
 
 ```sh
-printf '%s\n' '{"type":"list_skills_and_mcp_tools"}' | pluto api
+printf '%s\n' '{"type":"list_skills_and_mcp_tools"}' | plutovm api
 ```
 
 Copy a skill name from `skills` or a tool’s `server` and `name` from `tools`. Replace the JSON after `printf` in the chat command with one of these examples, using the names returned by your VM. Keep both arrays in `selection` and use an empty array for anything you aren’t selecting.
@@ -96,8 +96,8 @@ Recurring submissions for the same goal and UTC minute are deduplicated. If that
 Save and submit a prompt by ID. A submitted run keeps the prompt as it was when queued.
 
 ```sh
-printf '%s\n' '{"type":"save_goal","goal_id":"notes","prompt":"Summarize the Markdown files in the workspace."}' | pluto api
-printf '%s\n' '{"type":"submit_goal","goal_id":"notes"}' | pluto api
+printf '%s\n' '{"type":"save_goal","goal_id":"notes","prompt":"Summarize the Markdown files in the workspace."}' | plutovm api
+printf '%s\n' '{"type":"submit_goal","goal_id":"notes"}' | plutovm api
 ```
 
 The second request returns a `goal_run` event containing the queued run ID. Use `{"type":"goal_run","run_id":"…"}` for a single run, `{"type":"background_jobs"}` to list saved goal IDs and runs, `{"type":"saved_goal","goal_id":"notes"}` to read the saved prompt, or `{"type":"cancel_goal_run","run_id":"…"}` to stop a run. The job store lives under `/var/lib/pluto/autopilot`.

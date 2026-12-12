@@ -62,10 +62,10 @@ clock. Legacy facts are omitted from ordinary LTM retrieval.
 
 ## Existing Pluto behavior
 
-- `ChatStore` persists chat JSON beside the VM settings file, under `/var/lib/pluto/chats`, and stores messages as ordered role/text pairs. Tool records are indexed by their initiating user-message position. Archived chats are moved under `chats/archive`. [ChatStore](../pluto/src/history.rs)
-- The optional STM worker reads saved events from its per-chat count bookmark and publishes one shared summary in RAM with a bookmark per chat. The summary and those bookmarks are lost on service restart. [MemoryHarness](../pluto/src/vm_memory.rs)
-- STM job notifications are bounded and in memory; saved chat history is the backlog. LTM must also derive progress from the saved source rather than relying on a queue payload. [STM enqueue](../pluto/src/vm_memory.rs)
-- Tool definitions and executions are supplied through Pluto's `ToolSet` and agent loop. A `recall_memory` schema alone is insufficient; the implementation needs a built-in executor wired to the active VM service's LTM store. [Agent tool flow](../pluto/src/agent.rs)
+- `ChatStore` persists chat JSON beside the VM settings file, under `/var/lib/pluto/chats`, and stores messages as ordered role/text pairs. Tool records are indexed by their initiating user-message position. Archived chats are moved under `chats/archive`. [ChatStore](../src/history.rs)
+- The optional STM worker reads saved events from its per-chat count bookmark and publishes one shared summary in RAM with a bookmark per chat. The summary and those bookmarks are lost on service restart. [MemoryHarness](../src/vm_memory.rs)
+- STM job notifications are bounded and in memory; saved chat history is the backlog. LTM must also derive progress from the saved source rather than relying on a queue payload. [STM enqueue](../src/vm_memory.rs)
+- Tool definitions and executions are supplied through Pluto's `ToolSet` and agent loop. A `recall_memory` schema alone is insufficient; the implementation needs a built-in executor wired to the active VM service's LTM store. [Agent tool flow](../src/agent.rs)
 
 Transcript sequence numbers are **zero-based message indexes**. A bookmark is a count: `indexed_seq = N` means every message in `[0, N)` was considered by the extraction pipeline. This matches the STM worker's slice-and-advance behavior.
 
@@ -198,7 +198,7 @@ Keep database files and WAL/SHM sidecars under the private state directory. Incl
 
 ## Implementation and remaining validation
 
-1. **Store and migrations:** `rusqlite` with bundled FTS5, private database creation, schema migrations through version 3, FTS triggers, bounded queries, source-linked typed hidden layers, and transactional bookmark/fact writes are implemented in `pluto/src/vm_ltm.rs`.
+1. **Store and migrations:** `rusqlite` with bundled FTS5, private database creation, schema migrations through version 3, FTS triggers, bounded queries, source-linked typed hidden layers, and transactional bookmark/fact writes are implemented in `src/vm_ltm.rs`.
 2. **Worker and recovery:** saved-chat notifications plus startup/periodic reconciliation cover active and archived chats. Failed model output receives up to ten corrective passes; other failures use per-chat exponential backoff. LTM acquires the shared inference permit only when idle, giving STM priority. Completed goal runs are materialized as stable chat transcripts before indexing.
 3. **Prompt retrieval:** bounded lexical retrieval, a 600-token STM plus up-to-400-token LTM budget, tokenizer counting, and non-content diagnostics are wired into the VM chat and goal paths.
 4. **Tool and lifecycle:** `recall_memory`, LTM enablement, disablement, and confirmed clearing are available in the VM tool/settings path. Clearing records current transcript bookmarks so old chats are not silently reindexed.

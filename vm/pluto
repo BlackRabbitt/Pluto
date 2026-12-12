@@ -1,9 +1,21 @@
 #!/bin/sh
 set -eu
 
-assets=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+script=$0
+while [ -L "$script" ]; do
+    link=$(readlink "$script")
+    case "$link" in
+        /*) script=$link ;;
+        *) script=$(dirname -- "$script")/$link ;;
+    esac
+done
+assets=$(CDPATH='' cd -- "$(dirname -- "$script")" && pwd)
 instance=${PLUTO_INSTANCE:-${PLUTO_MACHINE:-pluto}}
 export LIMA_HOME="${PLUTO_LIMA_HOME:-$HOME/.pluto-lima}"
+# GUI launchers may inherit only the system PATH.
+if ! command -v limactl >/dev/null 2>&1; then
+    export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+fi
 validate_instance() {
     case "$1" in
         ''|-*|*[!a-zA-Z0-9_-]*) echo "Invalid Lima instance name" >&2; exit 2 ;;
@@ -21,30 +33,34 @@ as_user() {
 }
 
 usage() {
-    cat >&2 <<'USAGE'
+    if [ "${1:-2}" -ne 0 ]; then exec 1>&2; fi
+    cat <<'USAGE'
 Manage the local VM that runs Pluto.
 
-Usage: pluto/vm/vm install [--latest]
-       pluto/vm/vm create INSTANCE [--cpus=COUNT] [--memory=GIB] [--disk=GIB]
-       pluto/vm/vm build OUTPUT_BINARY
-       pluto/vm/vm setup PATH_TO_ALPINE_ARM64_PLUTO
-       pluto/vm/vm start | stop | status | api
-       pluto/vm/vm configure TOOLS_TOML
-       pluto/vm/vm set-env NAME < VALUE_FILE
-       pluto/vm/vm list-files [WORKSPACE_PATH]
-       pluto/vm/vm mkdir WORKSPACE_PATH
-       pluto/vm/vm import HOST_FILE WORKSPACE_NAME
-       pluto/vm/vm import --path HOST_FILE WORKSPACE_PATH
-       pluto/vm/vm import --folder HOST_FOLDER WORKSPACE_PATH
-       pluto/vm/vm import --skill HOST_FOLDER SKILL_NAME
-       pluto/vm/vm export WORKSPACE_NAME > HOST_FILE
-       pluto/vm/vm export --path WORKSPACE_PATH > HOST_FILE
-       pluto/vm/vm export --folder WORKSPACE_PATH > HOST_ZIP
-       pluto/vm/vm remove --file|--folder WORKSPACE_PATH
-       pluto/vm/vm forward-model HOST_PORT [VM_PORT]
-       pluto/vm/vm memory-ui [HOST_PORT]
+Usage: pluto install [--latest]
+       pluto create INSTANCE [--cpus=COUNT] [--memory=GIB] [--disk=GIB]
+       pluto build OUTPUT_BINARY
+       pluto setup PATH_TO_ALPINE_ARM64_PLUTO
+       pluto start | stop | restart | status
+       pluto api [--start]
+       pluto list [--format TEMPLATE [INSTANCE]]
+       pluto shell [--workdir=PATH] [-- COMMAND [ARG...]]
+       pluto configure TOOLS_TOML
+       pluto set-env NAME < VALUE_FILE
+       pluto list-files [WORKSPACE_PATH]
+       pluto mkdir WORKSPACE_PATH
+       pluto import HOST_FILE WORKSPACE_NAME
+       pluto import --path HOST_FILE WORKSPACE_PATH
+       pluto import --folder HOST_FOLDER WORKSPACE_PATH
+       pluto import --skill HOST_FOLDER SKILL_NAME
+       pluto export WORKSPACE_NAME > HOST_FILE
+       pluto export --path WORKSPACE_PATH > HOST_FILE
+       pluto export --folder WORKSPACE_PATH > HOST_ZIP
+       pluto remove --file|--folder WORKSPACE_PATH
+       pluto forward-model HOST_PORT [VM_PORT]
+       pluto memory-ui [HOST_PORT]
 USAGE
-    exit 2
+    exit "${1:-2}"
 }
 
 filename() {
@@ -195,6 +211,7 @@ fi
 validate_instance "$instance"
 
 case "${1:-}" in
+    --help|-h|help) usage 0 ;;
     create)
         shift 2
         for option do
@@ -223,10 +240,10 @@ case "${1:-}" in
         fi
         staging=$(mktemp -d)
         trap 'rm -rf -- "$staging"' EXIT
-        "$assets/vm" build "$staging/pluto"
+        "$assets/pluto" build "$staging/pluto"
         limactl create --tty=false --name="$instance" "$@" "$assets/lima.yaml"
-        if ! "$assets/vm" setup "$staging/pluto"; then
-            echo "VM '$instance' was created. Run PLUTO_INSTANCE=$instance pluto/vm/vm install to finish setup." >&2
+        if ! "$assets/pluto" setup "$staging/pluto"; then
+            echo "VM '$instance' was created. Run PLUTO_INSTANCE=$instance pluto install to finish setup." >&2
             exit 1
         fi
         ;;
@@ -237,7 +254,7 @@ case "${1:-}" in
                 [ "$#" -eq 2 ] || usage
                 source_dir=$(mktemp -d)
                 trap 'rm -rf -- "$source_dir"' EXIT
-                repository="$assets/../.."
+                repository="$assets/.."
                 branch=$(git -C "$repository" symbolic-ref --quiet --short HEAD) || {
                     echo 'Select a branch with an upstream before using --latest.' >&2; exit 2;
                 }
@@ -247,17 +264,17 @@ case "${1:-}" in
                     echo 'Set an upstream for this branch before using --latest.' >&2; exit 2
                 fi
                 git -C "$repository" fetch --no-tags -- "$remote" "$ref"
-                git -C "$repository" archive --output="$source_dir/source.tar" FETCH_HEAD pluto
+                git -C "$repository" archive --output="$source_dir/source.tar" FETCH_HEAD Cargo.toml Cargo.lock src vm
                 tar -C "$source_dir" -xf "$source_dir/source.tar"
-                "$source_dir/pluto/vm/vm" install
+                "$source_dir/vm/pluto" install
                 exit
                 ;;
             *) usage ;;
         esac
         staging=$(mktemp -d)
         trap 'rm -rf -- "$staging"' EXIT
-        "$assets/vm" build "$staging/pluto"
-        "$assets/vm" setup "$staging/pluto"
+        "$assets/pluto" build "$staging/pluto"
+        "$assets/pluto" setup "$staging/pluto"
         ;;
     build)
         [ "$#" -eq 2 ] && [ -n "$2" ] && [ ! -d "$2" ] || usage
@@ -339,7 +356,7 @@ case "${1:-}" in
             sh setup-vm.sh
         ' < "$staging/setup.tar"
         ;;
-    start|stop)
+    start|stop|restart)
         [ "$#" -eq 1 ] || usage
         limactl "$1" --tty=false "$instance"
         ;;
@@ -347,9 +364,42 @@ case "${1:-}" in
         [ "$#" -eq 1 ] || usage
         limactl list "$instance"
         ;;
+    list)
+        shift
+        case "$#" in
+            0) ;;
+            2|3)
+                [ "$1" = --format ] || usage
+                if [ "$#" -eq 3 ]; then validate_instance "$3"; fi
+                ;;
+            *) usage ;;
+        esac
+        exec limactl list "$@"
+        ;;
+    shell)
+        shift
+        guest_workdir=/
+        case "${1:-}" in
+            --workdir=/*) guest_workdir=${1#*=}; shift ;;
+        esac
+        if [ "$#" -gt 0 ]; then
+            [ "$1" = -- ] || usage
+            shift
+        fi
+        if [ "$#" -eq 0 ]; then
+            exec limactl shell --workdir="$guest_workdir" "$instance"
+        fi
+        exec limactl shell --tty=false --workdir="$guest_workdir" "$instance" "$@"
+        ;;
     api)
-        [ "$#" -eq 1 ] || usage
-        as_user pluto-api /usr/local/bin/pluto --vm-connect /run/pluto/api.sock
+        shift
+        case "$#" in
+            0) ;;
+            1) [ "$1" = --start ] || usage ;;
+            *) usage ;;
+        esac
+        exec limactl shell "$@" --tty=false --workdir=/ "$instance" \
+            sudo -n -u pluto-api -- /usr/local/bin/pluto --vm-connect /run/pluto/api.sock
         ;;
     configure)
         [ "$#" -eq 2 ] && [ -f "$2" ] || usage

@@ -1,4 +1,3 @@
 .DS_Store
 /target/
-/pluto/target/
-/pluto/tests/test-notes/.notes.sqlite3*
+/tests/test-notes/.notes.sqlite3*

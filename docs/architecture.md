@@ -37,7 +37,7 @@ flowchart TB
 | **`pluto-api`** | Owns service state and the API socket. Runs foreground chat, goal workers, and the optional memory worker. The managed STM server also runs under this account. |
 | **`pluto-tool`** | Runs local commands and stdio MCP servers in the guest workspace. The launcher supplies a clean environment. |
 
-The VM template uses **plain mode**, an empty host-mount list, disabled host-loopback access, and no built-in containers. The guest has outbound networking. A main model on the Mac can be reached through an explicitly configured model tunnel. The STM endpoint is guest-local. [Lima template](../pluto/vm/lima.yaml) · [VM provisioning](../pluto/vm/setup-vm.sh)
+The VM template uses **plain mode**, an empty host-mount list, disabled host-loopback access, and no built-in containers. The guest has outbound networking. A main model on the Mac can be reached through an explicitly configured model tunnel. The STM endpoint is guest-local. [Lima template](../vm/lima.yaml) · [VM provisioning](../vm/setup-vm.sh)
 
 ### CPU, RAM, and disk
 
@@ -48,7 +48,7 @@ The VM template uses **plain mode**, an empty host-mount list, disabled host-loo
 | **STM and LTM inference** | **LFM2.5-1.2B-Instruct QAD Q4_0**, ~696 MB on guest disk, served by `llama.cpp` on CPU at **`127.0.0.1:18092`**. One inference thread, one batch thread, one slot, **4,096 tokens** of context, and prompt caching disabled. |
 | **Main model** | Runs at the configured endpoint. Its compute and memory depend on where that endpoint runs. |
 
-The 1.2B model requires at least **2 GiB configured VM RAM**. [Build command](../pluto/vm/vm)
+The 1.2B model requires at least **2 GiB configured VM RAM**. [Build command](../vm/pluto)
 
 ## Memory harness
 
@@ -100,7 +100,7 @@ The worker processes up to three saved messages per batch. It allows **1,638 inp
 
 ### Lifecycle and diagnostics
 
-STM and LTM are off by default. Enabling either provisions the guest-local model runtime when needed. A service or VM restart clears the STM summary and bookmarks; LTM facts and bookmarks persist in SQLite. LTM can be cleared from VM settings without reindexing old transcripts. See the [LTM design and implementation](ltm-design.md). [STM worker](../pluto/src/vm_memory.rs) · [LTM store and worker](../pluto/src/vm_ltm.rs) · [Setup and diagnostics](deployment.md#short-term-memory)
+STM and LTM are off by default. Enabling either provisions the guest-local model runtime when needed. A service or VM restart clears the STM summary and bookmarks; LTM facts and bookmarks persist in SQLite. LTM can be cleared from VM settings without reindexing old transcripts. See the [LTM design and implementation](ltm-design.md). [STM worker](../src/vm_memory.rs) · [LTM store and worker](../src/vm_ltm.rs) · [Setup and diagnostics](deployment.md#short-term-memory)
 
 The diagnostics API returns the live summary, server status, and bookmark map. The VM log records whether a later turn used the published summary. [Memory diagnostics](deployment.md#memory-diagnostics)
 
@@ -170,4 +170,4 @@ flowchart TB
 | Skills | `find_skills` and `load_skill` when skills are registered. Selected skills are preloaded. | `find_skills` returns up to three matches. `load_skill` supplies the selected instructions. |
 | MCP | Selected schemas are included immediately. Without a selection, initial schemas are included when the catalog fits the three-tool and 8 KiB limits. | `find_tools` can expose the matching schema on the next model request. |
 
-Pluto builds in-memory BM25 indexes for skill and MCP discovery at turn startup and reuses them during the turn. [API types](../pluto/src/api.rs) · [Goal jobs and schedules](api.md#background-jobs)
+Pluto builds in-memory BM25 indexes for skill and MCP discovery at turn startup and reuses them during the turn. [API types](../src/api.rs) · [Goal jobs and schedules](api.md#background-jobs)

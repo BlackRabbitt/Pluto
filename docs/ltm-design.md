@@ -2,7 +2,7 @@
 
 **Status:** Implementation reference for the first local, lexical-retrieval version of Pluto's long-term memory (LTM) in VM mode. The service and settings paths are implemented; Lima runtime evaluation remains a release check.
 
-[Current architecture](architecture.md#memory-harness) · [Memory research](../research/MEMORY.md) · [Development guide](../DEVELOPMENT.md#code-map)
+[Current architecture](architecture.md#memory-harness) · [Development guide](../DEVELOPMENT.md#code-map)
 
 ## Goals and boundaries
 

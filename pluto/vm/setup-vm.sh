@@ -3,7 +3,7 @@ set -eu
 
 if ! command -v apk >/dev/null 2>&1; then
     printf '%s\n' 'Pluto setup requires an Alpine Linux guest with apk.' \
-        'If this Lima instance uses another distribution, create a Pluto VM with a new name (Desktop → New VM or pluto/vm/vm create NAME).' \
+        'If this Lima instance uses another distribution, choose a new name and run pluto/vm/vm create NAME.' \
         'Use the new instance name for future installs and updates.' >&2
     exit 1
 fi

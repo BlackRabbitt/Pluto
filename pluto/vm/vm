@@ -22,7 +22,7 @@ as_user() {
 
 usage() {
     cat >&2 <<'USAGE'
-Manage Pluto VM, the optional sandbox for Pluto.
+Manage the local VM that runs Pluto.
 
 Usage: pluto/vm/vm install [--latest]
        pluto/vm/vm create INSTANCE [--cpus=COUNT] [--memory=GIB] [--disk=GIB]

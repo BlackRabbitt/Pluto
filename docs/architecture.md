@@ -2,16 +2,16 @@
 
 [Sandbox](#sandbox) · [Memory harness](#memory-harness) · [LTM design and implementation](ltm-design.md) · [Complete system](#system-diagram)
 
-Pluto Desktop supports standalone execution on the Mac and isolated execution in a Linux VM. The diagrams below show the current VM design, including optional STM and persistent LTM for VM mode.
+Pluto runs inside a Linux VM with optional short-term memory (STM) and persistent long-term memory (LTM).
 
 ## Sandbox
 
 ```mermaid
 flowchart TB
     subgraph Host["Host · macOS on Apple Silicon"]
-        Desktop["Pluto Desktop · user account"]
+        Cli["Terminal · Pluto VM CLI"]
         Lima["Lima VZ · VM lifecycle and SSH"]
-        Desktop --> Lima
+        Cli --> Lima
     end
 
     subgraph Guest["Guest · Alpine Linux ARM64"]
@@ -32,13 +32,12 @@ flowchart TB
 
 | Layer or profile | Execution and access |
 | --- | --- |
-| **Standalone mode** | The Pluto library runs inside Desktop. Terminal commands and local MCP servers use the Mac user's permissions. |
-| **VM mode** | Desktop uses Lima SSH to reach the guest's private Unix socket. The service runs the chat and tool loop inside the guest. |
+| **Host CLI** | The VM CLI uses Lima SSH to reach the guest's private Unix socket. The service runs the chat and tool loop inside the guest. |
 | **`root`** | OpenRC supervises the Pluto service and BusyBox cron. The installer provisions accounts and grants scoped operations for crontab changes, tools, and the optional STM runtime package install. |
 | **`pluto-api`** | Owns service state and the API socket. Runs foreground chat, goal workers, and the optional memory worker. The managed STM server also runs under this account. |
 | **`pluto-tool`** | Runs local commands and stdio MCP servers in the guest workspace. The launcher supplies a clean environment. |
 
-The VM template uses **plain mode**, an empty host-mount list, disabled host-loopback access, and no built-in containers. The guest has outbound networking. A main model on the Mac can be reached through an explicitly configured model tunnel. The STM endpoint is guest-local. [Lima template](../pluto/vm/lima.yaml) · [VM provisioning](../pluto/vm/setup-vm.sh) · [Sandbox boundaries](../research/SANDBOXING.md#2-what-crosses-the-vm-boundary)
+The VM template uses **plain mode**, an empty host-mount list, disabled host-loopback access, and no built-in containers. The guest has outbound networking. A main model on the Mac can be reached through an explicitly configured model tunnel. The STM endpoint is guest-local. [Lima template](../pluto/vm/lima.yaml) · [VM provisioning](../pluto/vm/setup-vm.sh)
 
 ### CPU, RAM, and disk
 
@@ -49,7 +48,7 @@ The VM template uses **plain mode**, an empty host-mount list, disabled host-loo
 | **STM and LTM inference** | **LFM2.5-1.2B-Instruct QAD Q4_0**, ~696 MB on guest disk, served by `llama.cpp` on CPU at **`127.0.0.1:18092`**. One inference thread, one batch thread, one slot, **4,096 tokens** of context, and prompt caching disabled. |
 | **Main model** | Runs at the configured endpoint. Its compute and memory depend on where that endpoint runs. |
 
-The 1.2B model requires at least **2 GiB configured VM RAM**. The earlier 350M benchmark does not predict the larger model's RAM use or latency; measure the new model on representative VMs before lowering this minimum. [Build command](../pluto/vm/vm) · [Benchmark](../experiments/pluto-memory/README.md#results)
+The 1.2B model requires at least **2 GiB configured VM RAM**. [Build command](../pluto/vm/vm)
 
 ## Memory harness
 
@@ -89,7 +88,7 @@ flowchart LR
 | Memory queue job | Chat or goal runner → memory worker · RAM | Source ID, saved chat or run path, target sequence, enqueue time, and trace reference. The bounded queue has eight slots. |
 | Model input | Memory worker · temporary RAM | Previous summary, up to two preceding messages, and the next batch with bounded recent tool-result excerpts. Routine successful terminal runs stay in the transcript. |
 | `SharedSnapshot` | Memory worker publishes · RAM | `text: String`, rendered prompt text, its local token count, and `through_seq_by_chat: BTreeMap<String, usize>`. One immutable snapshot is published through `Arc<Mutex<Arc<SharedSnapshot>>>`. |
-| `MemoryDiagnostics` | VM API → Desktop | Server status plus the current shared summary and bookmarks. The rotating JSONL event log records queue status, timings, token counts, failures, and use of STM. |
+| `MemoryDiagnostics` | VM API → client | Server status plus the current shared summary and bookmarks. The rotating JSONL event log records queue status, timings, token counts, failures, and use of STM. |
 
 ### Update and prompt handoff
 
@@ -101,15 +100,15 @@ The worker processes up to three saved messages per batch. It allows **1,638 inp
 
 ### Lifecycle and diagnostics
 
-STM and LTM are off by default. Enabling either provisions the guest-local model runtime when needed. A service or VM restart clears the STM summary and bookmarks; LTM facts and bookmarks persist in SQLite. LTM can be cleared from VM settings without reindexing old transcripts. See the [LTM design and implementation](ltm-design.md). [STM worker](../pluto/src/vm_memory.rs) · [LTM store and worker](../pluto/src/vm_ltm.rs) · [Setup and diagnostics](../pluto/vm/README.md#short-term-memory)
+STM and LTM are off by default. Enabling either provisions the guest-local model runtime when needed. A service or VM restart clears the STM summary and bookmarks; LTM facts and bookmarks persist in SQLite. LTM can be cleared from VM settings without reindexing old transcripts. See the [LTM design and implementation](ltm-design.md). [STM worker](../pluto/src/vm_memory.rs) · [LTM store and worker](../pluto/src/vm_ltm.rs) · [Setup and diagnostics](deployment.md#short-term-memory)
 
-The VM diagnostics view shows the live summary, server status, and bookmark map. It also distinguishes a published summary from a summary actually included in a chat request. The earlier CPU replay and later live guest smoke test establish performance and cross-chat injection on their fixtures. Live reviews have also shown a bookmark advancing despite a missed correction. [Memory diagnostics](../pluto/vm/README.md#memory-diagnostics) · [CPU replay](../experiments/pluto-memory/README.md#results)
+The diagnostics API returns the live summary, server status, and bookmark map. The VM log records whether a later turn used the published summary. [Memory diagnostics](deployment.md#memory-diagnostics)
 
 ## System diagram
 
 ```mermaid
 flowchart TB
-    Desktop["Mac · Pluto Desktop<br/>Chat, approvals, jobs, schedules, VM settings, diagnostics"]
+    Cli["Mac · Pluto VM CLI"]
     Main["Configured main model<br/>Local or OpenAI-compatible profile"]
     Remote["Remote HTTP MCP servers"]
 
@@ -151,36 +150,24 @@ flowchart TB
         Tools <--> Workspace
     end
 
-    Desktop <-->|"Lima SSH · Request / Response JSON"| Api
+    Cli <-->|"Lima SSH · Request / Response JSON"| Api
     Agent <-->|"Messages, model replies, and tool calls"| Main
     Skills <-->|"Discovery and remote calls"| Remote
 ```
 
 | Interface | Data and ownership |
 | --- | --- |
-| Desktop ↔ VM | Rust `Request` and `Response` enums serialized as newline-delimited JSON. Desktop reads status and streams chat updates over SSH. |
+| Host CLI ↔ VM | Rust `Request` and `Response` enums serialized as newline-delimited JSON. The CLI relays API requests and events over SSH. |
 | VM settings → main model | `ModelSettings` selects `LocalOnly` or `OpenAiCompatible`. Each `ModelProfile` holds the provider configuration, URL, model name, token environment reference, and context limit. |
-| Desktop or cron → goal worker | Saved goals and `GoalRun` state live on VM disk. Recurring and one-time schedules submit runs through the service. Goals reuse the model and tool loop. |
+| API or cron → goal worker | Saved goals and `GoalRun` state live on VM disk. Recurring and one-time schedules submit runs through the service. Goals reuse the model and tool loop. |
 | Agent → tools | Selected or discovered schemas, tool calls, results, and approval decisions. Local subprocesses run as `pluto-tool`. |
 
 ### What the model can call
 
 | Capability | Initial request | On demand |
 | --- | --- | --- |
-| Local commands | `terminal`. VM Desktop chat also exposes package installation when enabled. | Terminal commands run installed executables under the guest tool account. |
+| Local commands | `terminal`. | Terminal commands run installed executables under the guest tool account. |
 | Skills | `find_skills` and `load_skill` when skills are registered. Selected skills are preloaded. | `find_skills` returns up to three matches. `load_skill` supplies the selected instructions. |
 | MCP | Selected schemas are included immediately. Without a selection, initial schemas are included when the catalog fits the three-tool and 8 KiB limits. | `find_tools` can expose the matching schema on the next model request. |
 
-Pluto builds in-memory BM25 indexes for skill and MCP discovery at turn startup and reuses them during the turn. [API types](../pluto/src/api.rs) · [Goal jobs and schedules](../pluto/vm/README.md#background-jobs) · [Tool discovery](../research/TOOL_DISCOVERY.md#bm25-search-data-in-memory)
-
-## Diagram revisions
-
-| Revision | Date | Changes |
-| --- | --- | --- |
-| 7 | 2026-12-08 | Reorganized the current architecture into sandbox, memory harness, and complete system views with execution profiles, data types, and resource boundaries. |
-| 6 | 2026-12-08 | Added shared STM with one bookmark per chat. |
-| 5 | 2026-12-08 | Added the VM STM worker, context flow, and diagnostics. |
-| 4 | 2026-12-06 | Added implemented skill and MCP discovery and linked proposed Autopilot roles. |
-| 3 | 2026-11-28 | Added the VM clock and one-time schedules. |
-| 2 | 2026-11-28 | Added Desktop-managed schedules and scoped crontab updates. |
-| 1 | 2026-11-28 | Recorded the layered VM, chat, and background job architecture. |
+Pluto builds in-memory BM25 indexes for skill and MCP discovery at turn startup and reuses them during the turn. [API types](../pluto/src/api.rs) · [Goal jobs and schedules](api.md#background-jobs)

@@ -1,7 +1,13 @@
+//! Bounded inward summaries built from already attributed original evidence.
 use super::*;
+use std::collections::BTreeSet;
 
 const MAX_DEPTH: u32 = 3;
-const RETRY_DELAY_MS: i64 = 120_000;
+const MAX_PARENT_CANDIDATES: i64 = 96;
+const MAX_EVIDENCE: usize = 12;
+const MAX_BRIEF_BYTES: usize = 420;
+const MAX_VISIBLE_ASSERTION_BYTES: usize = 200;
+const MAX_VISIBLE_TOPIC_BYTES: usize = 80;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ClockConnection {
@@ -10,229 +16,638 @@ pub struct ClockConnection {
     pub newer_key: String,
     pub content: String,
     pub depth: u32,
+    pub recall_reference: String,
 }
 
+#[derive(Clone)]
 struct Parent {
     id: i64,
     key: String,
     source_ref: String,
     chat_id: String,
-    content: String,
+    entity: Option<String>,
     topic: Option<String>,
-    stage: MemoryStage,
     depth: u32,
     evidence: Vec<LtmEvidence>,
     observed_at_ms: Option<i64>,
     message_seq: i64,
+    older: Option<i64>,
+    newer: Option<i64>,
+    active: bool,
+    content: String,
+    stage: Option<MemoryStage>,
 }
 
+const SELECT_PARENT: &str =
+    "SELECT f.fact_id,f.clock_key,f.source_ref,f.chat_id,f.entity,f.topic,f.clock_depth,
+            f.evidence_json,s.timestamp_ms,s.message_seq,f.older_fact_id,f.newer_fact_id,f.status,
+            f.content,f.clock_stage
+     FROM ltm_attributed_facts f JOIN ltm_sources s ON s.source_ref=f.source_ref";
+
 fn read_parent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Parent> {
-    let evidence = serde_json::from_str(&row.get::<_, String>(8)?).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(error))
-    })?;
     Ok(Parent {
         id: row.get(0)?,
         key: row.get(1)?,
         source_ref: row.get(2)?,
         chat_id: row.get(3)?,
-        content: row.get(4)?,
+        entity: row.get(4)?,
         topic: row.get(5)?,
-        stage: MemoryStage::from_sql(row.get(6)?).unwrap_or_default(),
-        depth: row.get(7)?,
-        evidence,
-        observed_at_ms: row.get(9)?,
-        message_seq: row.get(10)?,
+        depth: row.get(6)?,
+        // A malformed legacy payload cannot supply a valid lineage.
+        evidence: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
+        observed_at_ms: row.get(8)?,
+        message_seq: row.get(9)?,
+        older: row.get(10)?,
+        newer: row.get(11)?,
+        active: row.get::<_, String>(12)? == "active",
+        content: row.get(13)?,
+        stage: MemoryStage::from_sql(row.get(14)?),
     })
-}
-
-fn terms(text: &str) -> std::collections::BTreeSet<String> {
-    normalize_node_key(text)
-        .split('-')
-        .filter(|word| {
-            word.len() > 2
-                && !matches!(
-                    *word,
-                    "the"
-                        | "and"
-                        | "was"
-                        | "for"
-                        | "has"
-                        | "that"
-                        | "with"
-                        | "from"
-                        | "user"
-                        | "this"
-                        | "memory"
-                        | "into"
-                        | "will"
-                )
-        })
-        .map(str::to_owned)
-        .collect()
 }
 
 fn precedes(older: &Parent, newer: &Parent) -> bool {
     match (older.observed_at_ms, newer.observed_at_ms) {
-        (Some(earlier), Some(later)) if earlier != later => earlier < later,
-        _ => older.chat_id == newer.chat_id && older.message_seq <= newer.message_seq,
+        (Some(left), Some(right)) if left != right => left < right,
+        // A saved message sequence only orders events inside its own chat.
+        _ => older.chat_id == newer.chat_id && older.message_seq < newer.message_seq,
     }
 }
 
-fn same_topic(older: &Parent, newer: &Parent) -> bool {
-    older.key == newer.key
-        || older
-            .topic
-            .as_deref()
-            .zip(newer.topic.as_deref())
-            .is_some_and(|(left, right)| {
-                let left = normalize_node_key(left);
-                !left.is_empty() && left == normalize_node_key(right)
+fn primary(parent: &Parent) -> Option<&LtmEvidence> {
+    parent.evidence.iter().find(|evidence| {
+        evidence.source_ref == parent.source_ref && !evidence.quote.trim().is_empty()
+    })
+}
+
+fn scope(text: Option<&str>) -> Option<String> {
+    text.map(normalize_node_key).filter(|key| !key.is_empty())
+}
+
+fn distinctive(text: &str) -> bool {
+    text.split('-')
+        .filter(|part| {
+            part.len() > 2
+                && !matches!(
+                    *part,
+                    "the"
+                        | "and"
+                        | "for"
+                        | "project"
+                        | "progress"
+                        | "decision"
+                        | "context"
+                        | "memory"
+                        | "shopping"
+                        | "preferences"
+                        | "research"
+                )
+        })
+        .count()
+        >= 2
+}
+
+fn compatible(left: &Parent, right: &Parent) -> bool {
+    if left.key.starts_with("verified-setting-") || right.key.starts_with("verified-setting-") {
+        return false;
+    }
+    let le = scope(left.entity.as_deref());
+    let re = scope(right.entity.as_deref());
+    let lt = scope(left.topic.as_deref());
+    let rt = scope(right.topic.as_deref());
+    if le.as_ref().zip(re.as_ref()).is_some_and(|(a, b)| a != b)
+        || lt.as_ref().zip(rt.as_ref()).is_some_and(|(a, b)| a != b)
+    {
+        return false;
+    }
+
+    // Exact subject metadata is required. Lexical overlap alone can mix two
+    // different TV purchases, projects, or decisions.
+    let same_entity = le
+        .as_ref()
+        .zip(re.as_ref())
+        .is_some_and(|(a, b)| a == b && distinctive(a));
+    let same_topic = lt
+        .as_ref()
+        .zip(rt.as_ref())
+        .is_some_and(|(a, b)| a == b && distinctive(a));
+    let same_key = left.key == right.key && !left.key.is_empty();
+    if left.chat_id == right.chat_id {
+        // Extraction already resolved a stable lifecycle key. It is local to
+        // this thread; a short subject such as "TV" is not cross-chat proof.
+        return same_key || same_entity || same_topic;
+    }
+    if !(same_entity || same_topic) {
+        return false;
+    }
+
+    // Across chats, a generic model-supplied scope is insufficient: require
+    // that both original passages name the shared scope, or that one linked
+    // the other's original source explicitly during extraction.
+    let explicit_link = left
+        .evidence
+        .iter()
+        .any(|e| e.source_ref == right.source_ref)
+        || right
+            .evidence
+            .iter()
+            .any(|e| e.source_ref == left.source_ref);
+    explicit_link
+        || [
+            same_entity.then_some(le.as_deref()).flatten(),
+            same_topic.then_some(lt.as_deref()).flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|named| {
+            [left, right].into_iter().all(|parent| {
+                primary(parent).is_some_and(|p| normalize_node_key(&p.quote).contains(named))
             })
+        })
 }
 
-fn similarity(older: &Parent, newer: &Parent) -> usize {
-    if !precedes(older, newer) || older.evidence.is_empty() || older.content == newer.content {
-        return 0;
+fn load_parent(connection: &Connection, id: i64) -> Result<Option<Parent>> {
+    Ok(connection
+        .query_row(
+            &format!("{SELECT_PARENT} WHERE f.fact_id=?1"),
+            [id],
+            read_parent,
+        )
+        .optional()?)
+}
+
+fn exact_authority(connection: &Connection, passage: &LtmEvidence) -> Result<bool> {
+    if passage.quote.trim().is_empty() || contains_secret_marker(&passage.quote) {
+        return Ok(false);
     }
-    let old_terms = terms(&format!(
-        "{} {}",
-        older.topic.as_deref().unwrap_or(""),
-        older.content
-    ));
-    let new_terms = terms(&format!(
-        "{} {}",
-        newer.topic.as_deref().unwrap_or(""),
-        newer.content
-    ));
-    let overlap = old_terms.intersection(&new_terms).count();
-    if same_topic(older, newer) {
-        10 + overlap
-    } else if overlap >= 2 {
-        overlap
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ltm_sources
+          WHERE source_ref=?1 AND instr(content,?2)>0
+            AND (role='user' OR (source_kind='tool_result' AND tool_status='succeeded')))",
+        params![passage.source_ref, passage.quote],
+        |row| row.get(0),
+    )?)
+}
+
+fn collect_leaves(
+    connection: &Connection,
+    node: &Parent,
+    seen: &mut BTreeSet<i64>,
+    leaves: &mut Vec<Parent>,
+    remaining: u32,
+) -> Result<bool> {
+    if node.depth > remaining || !seen.insert(node.id) {
+        return Ok(false);
+    }
+    if node.depth == 0 {
+        if node.older.is_some()
+            || node.newer.is_some()
+            || node.evidence.len() > MAX_EVIDENCE
+            || primary(node).is_none()
+        {
+            return Ok(false);
+        }
+        for passage in &node.evidence {
+            if !exact_authority(connection, passage)? {
+                return Ok(false);
+            }
+        }
+        leaves.push(node.clone());
+        return Ok(true);
+    }
+    let (Some(older), Some(newer)) = (node.older, node.newer) else {
+        return Ok(false);
+    };
+    // Parent ids must already have existed when this brief was written.
+    if older >= node.id || newer >= node.id || remaining == 0 {
+        return Ok(false);
+    }
+    let (Some(older), Some(newer)) = (
+        load_parent(connection, older)?,
+        load_parent(connection, newer)?,
+    ) else {
+        return Ok(false);
+    };
+    if newer.depth != 0
+        || node.source_ref != newer.source_ref
+        || node.depth != older.depth.max(newer.depth) + 1
+    {
+        return Ok(false);
+    }
+    Ok(
+        collect_leaves(connection, &older, seen, leaves, remaining - 1)?
+            && collect_leaves(connection, &newer, seen, leaves, remaining - 1)?,
+    )
+}
+
+fn lineage(connection: &Connection, parent: &Parent) -> Result<Option<Vec<Parent>>> {
+    let mut leaves = Vec::new();
+    if !collect_leaves(
+        connection,
+        parent,
+        &mut BTreeSet::new(),
+        &mut leaves,
+        MAX_DEPTH,
+    )? {
+        return Ok(None);
+    }
+    if leaves.windows(2).any(|p| !precedes(&p[0], &p[1]))
+        || leaves
+            .iter()
+            .enumerate()
+            .any(|(i, leaf)| leaves[..i].iter().any(|earlier| !compatible(earlier, leaf)))
+    {
+        return Ok(None);
+    }
+    Ok(Some(leaves))
+}
+
+struct Brief {
+    older: Parent,
+    newer: Parent,
+    content: String,
+    evidence: Vec<LtmEvidence>,
+    leaf_ids: BTreeSet<i64>,
+    depth: u32,
+}
+
+fn prepare_brief(
+    connection: &Connection,
+    older: &Parent,
+    newer: &Parent,
+    live: bool,
+) -> Result<Option<Brief>> {
+    if older.depth >= MAX_DEPTH
+        || newer.depth != 0
+        || (live && !newer.active)
+        || !precedes(older, newer)
+    {
+        return Ok(None);
+    }
+    let (Some(mut leaves), Some(mut latest)) =
+        (lineage(connection, older)?, lineage(connection, newer)?)
+    else {
+        return Ok(None);
+    };
+    if leaves.iter().any(|leaf| !compatible(leaf, newer)) {
+        return Ok(None);
+    }
+    leaves.append(&mut latest);
+    Ok(assemble(older, newer, &leaves))
+}
+
+fn assemble(older: &Parent, newer: &Parent, leaves: &[Parent]) -> Option<Brief> {
+    let mut source_refs = BTreeSet::new();
+    let mut unique_quotes = BTreeSet::new();
+    for leaf in leaves {
+        let quote = primary(leaf)
+            .expect("lineage validated primary source")
+            .quote
+            .trim();
+        if !source_refs.insert(&leaf.source_ref) || !unique_quotes.insert(normalize_node_key(quote))
+        {
+            // Merely repeating an already supported observation is no abstraction.
+            return None;
+        }
+    }
+
+    // Only the latest complete short assertion is visible at this depth.
+    // Earlier wording and values are still available at the parent pointers.
+    // Stage names are recorded metadata, not generated claims of completion.
+    let latest = primary(newer)?.quote.trim();
+    let latest = if latest.len() <= MAX_VISIBLE_ASSERTION_BYTES {
+        latest
     } else {
-        0
+        let verified = newer.content.trim();
+        if verified.is_empty() || verified.len() > MAX_VISIBLE_ASSERTION_BYTES {
+            return None;
+        }
+        verified
+    };
+    let topic = newer
+        .topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.len() <= MAX_VISIBLE_TOPIC_BYTES)
+        .unwrap_or("Linked memory");
+    let mut stages = Vec::new();
+    for milestone in leaves {
+        let stage = milestone.stage.map(|s| s.as_str()).unwrap_or("record");
+        if stages.last() != Some(&stage) {
+            stages.push(stage);
+        }
     }
+    let content = if stages.len() == 1 {
+        format!(
+            "{topic} ({} {} records). Latest: {latest}",
+            leaves.len(),
+            stages[0]
+        )
+    } else {
+        format!("{topic} ({}). Latest: {latest}", stages.join(" → "))
+    };
+    if content.len() > MAX_BRIEF_BYTES || contains_secret_marker(&content) {
+        return None;
+    }
+    // Latest evidence first, preserving the existing recall/Explorer contract.
+    let mut evidence = Vec::new();
+    for passage in leaves.iter().rev().flat_map(|leaf| &leaf.evidence) {
+        if !evidence.contains(passage) {
+            evidence.push(passage.clone());
+        }
+    }
+    if evidence.len() > MAX_EVIDENCE {
+        return None;
+    }
+    Some(Brief {
+        older: older.clone(),
+        newer: newer.clone(),
+        content,
+        evidence,
+        leaf_ids: leaves.iter().map(|leaf| leaf.id).collect(),
+        depth: older.depth + 1,
+    })
+}
+
+fn next_pending(connection: &Connection, now: i64) -> Result<Option<Parent>> {
+    Ok(connection
+        .query_row(
+            &format!(
+                "{SELECT_PARENT}
+         WHERE f.consolidate_after_ms <= ?1 AND f.status='active'
+         ORDER BY f.consolidate_after_ms,s.timestamp_ms,s.message_seq,f.fact_id LIMIT 1"
+            ),
+            [now],
+            read_parent,
+        )
+        .optional()?)
+}
+
+fn duplicate_brief(connection: &Connection, brief: &Brief) -> Result<bool> {
+    let mut statement = connection.prepare(&format!(
+        "{SELECT_PARENT} WHERE f.newer_fact_id=?1 AND f.clock_depth>=?2 AND f.status='active'
+         ORDER BY f.clock_depth DESC,f.fact_id DESC LIMIT ?3"
+    ))?;
+    let rows = statement.query_map(
+        params![brief.newer.id, brief.depth, MAX_PARENT_CANDIDATES],
+        read_parent,
+    )?;
+    for row in rows {
+        if let Some(leaves) = lineage(connection, &row?)?
+            && brief
+                .leaf_ids
+                .iter()
+                .all(|id| leaves.iter().any(|leaf| leaf.id == *id))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn active_subsets(connection: &Connection, brief: &Brief) -> Result<Vec<i64>> {
+    let mut statement = connection.prepare(&format!(
+        "{SELECT_PARENT} WHERE f.newer_fact_id=?1 AND f.clock_depth>0 AND f.status='active'
+         ORDER BY f.fact_id DESC LIMIT ?2"
+    ))?;
+    let rows = statement.query_map(params![brief.newer.id, MAX_PARENT_CANDIDATES], read_parent)?;
+    let mut covered = Vec::new();
+    for row in rows {
+        let row = row?;
+        if let Some(leaves) = lineage(connection, &row)?
+            && leaves.iter().all(|leaf| brief.leaf_ids.contains(&leaf.id))
+        {
+            covered.push(row.id);
+        }
+    }
+    Ok(covered)
+}
+
+fn candidate_pool(connection: &Connection, pending: &Parent) -> Result<Vec<Parent>> {
+    let Some(leaves) = lineage(connection, pending)? else {
+        return Ok(Vec::new());
+    };
+    let terminal = leaves.last().expect("valid lineage is nonempty");
+    let mut statement = connection.prepare(&format!(
+        "{SELECT_PARENT} WHERE f.fact_id<>?1 AND f.clock_depth<=?2
+          AND f.clock_key IS NOT NULL AND f.fact_key NOT LIKE 'retract:%'
+          AND (f.clock_key=?3 OR lower(f.topic)=lower(?4) OR lower(f.entity)=lower(?5))
+         ORDER BY f.clock_depth DESC,s.timestamp_ms DESC,s.message_seq DESC,f.fact_id DESC
+         LIMIT ?6"
+    ))?;
+    let rows = statement.query_map(
+        params![
+            pending.id,
+            MAX_DEPTH,
+            terminal.key,
+            terminal.topic,
+            terminal.entity,
+            MAX_PARENT_CANDIDATES
+        ],
+        read_parent,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn repeats_previous(connection: &Connection, candidate: &Parent, pool: &[Parent]) -> Result<bool> {
+    let Some(quote) = primary(candidate) else {
+        return Ok(false);
+    };
+    let normalized = normalize_node_key(&quote.quote);
+    for known in pool {
+        if known.depth == 0
+            && precedes(known, candidate)
+            && compatible(known, candidate)
+            && primary(known).is_some_and(|p| normalize_node_key(&p.quote) == normalized)
+            && lineage(connection, known)?.is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn build_pending(connection: &Connection, pending: &Parent) -> Result<Option<Brief>> {
+    let mut pool = candidate_pool(connection, pending)?;
+    if pending.depth == 0 && repeats_previous(connection, pending, &pool)? {
+        return Ok(None);
+    }
+    // First extend the strongest compatible earlier brief. Later parents remain
+    // raw facts to keep stale-brief checks and outward links unambiguous.
+    if pending.depth == 0 {
+        for older in &pool {
+            if let Some(brief) = prepare_brief(connection, older, pending, true)? {
+                if duplicate_brief(connection, &brief)? {
+                    return Ok(None);
+                }
+                return Ok(Some(brief));
+            }
+        }
+    }
+    // Re-enqueued briefs and late arriving older originals can grow into the
+    // earliest already-known newer event even when it is no longer scheduled.
+    pool.sort_by_key(|leaf| (leaf.observed_at_ms, leaf.message_seq, leaf.id));
+    for newer in &pool {
+        if newer.depth == 0 && repeats_previous(connection, newer, &pool)? {
+            continue;
+        }
+        if let Some(brief) = prepare_brief(connection, pending, newer, true)?
+            && !duplicate_brief(connection, &brief)?
+        {
+            return Ok(Some(brief));
+        }
+    }
+    Ok(None)
+}
+
+fn insert_brief(
+    connection: &Connection,
+    brief: &Brief,
+    now: i64,
+    live: bool,
+) -> Result<Option<Parent>> {
+    let key = format!("connection-{}-{}", brief.older.id, brief.newer.id);
+    let inserted = connection.execute(
+        "INSERT OR IGNORE INTO ltm_facts(
+            chat_id,source_seq_start,source_seq_end,fact_key,category,entity,topic,content,
+            confidence,extraction_version,created_at_ms,source_ref,layer,evidence_json,
+            clock_key,clock_stage,clock_depth,older_fact_id,newer_fact_id,consolidate_after_ms,status)
+         SELECT chat_id,source_seq_start,source_seq_end,?1,'context',entity,topic,?2,1.0,
+            extraction_version,?3,source_ref,'durable',?4,?1,clock_stage,?5,?6,fact_id,?8,?9
+         FROM ltm_facts WHERE fact_id=?7 AND clock_depth=0 AND (NOT ?10 OR status='active')",
+        params![
+            key, brief.content, now, serde_json::to_string(&brief.evidence)?, brief.depth,
+            brief.older.id, brief.newer.id, (live && brief.depth < MAX_DEPTH).then_some(now),
+            if live { "active" } else { "superseded" }, live,
+        ],
+    )?;
+    if inserted > 0 {
+        let id = connection.last_insert_rowid();
+        super::link_fact_evidence(connection, id, &brief.evidence)?;
+        return load_parent(connection, id);
+    }
+    if live {
+        return Ok(None);
+    }
+    // A prior run may already have built the same exact historical prefix.
+    Ok(connection
+        .query_row(
+            &format!(
+                "{SELECT_PARENT} WHERE f.clock_key=?1 AND f.older_fact_id=?2 AND f.newer_fact_id=?3"
+            ),
+            params![key, brief.older.id, brief.newer.id],
+            read_parent,
+        )
+        .optional()?)
+}
+
+fn historical_prefix(connection: &Connection, pending: &Parent, now: i64) -> Result<Option<Brief>> {
+    if !pending.active || pending.depth != 0 || lineage(connection, pending)?.is_none() {
+        return Ok(None);
+    }
+    // Reconstruct versions of this exact key when extraction already
+    // superseded the old rows in one commit. No cross-key guessing here.
+    let mut branches = candidate_pool(connection, pending)?;
+    if repeats_previous(connection, pending, &branches)? {
+        return Ok(None);
+    }
+    branches.retain(|p| {
+        p.depth == 0
+            && !p.active
+            && p.key == pending.key
+            && precedes(p, pending)
+            && compatible(p, pending)
+    });
+    branches.sort_by_key(|leaf| (leaf.observed_at_ms, leaf.message_seq, leaf.id));
+    let mut raw = vec![pending.clone()];
+    for leaf in branches.into_iter().rev() {
+        if raw.len() > MAX_DEPTH as usize {
+            break;
+        }
+        if raw
+            .iter()
+            .any(|later| !precedes(&leaf, later) || !compatible(&leaf, later))
+            || lineage(connection, &leaf)?.is_none()
+        {
+            continue;
+        }
+        let mut proposal = vec![leaf.clone()];
+        proposal.extend(raw.iter().cloned());
+        if assemble(&leaf, pending, &proposal).is_some() {
+            raw = proposal;
+        }
+    }
+    if raw.len() < 3 {
+        return Ok(None);
+    }
+    let mut parent = raw[0].clone();
+    for milestone in &raw[1..raw.len() - 1] {
+        let Some(part) = prepare_brief(connection, &parent, milestone, false)? else {
+            anyhow::bail!("validated historical timeline no longer materializable");
+        };
+        let Some(prefix) = insert_brief(connection, &part, now, false)? else {
+            anyhow::bail!("could not retain validated historical timeline");
+        };
+        parent = prefix;
+    }
+    prepare_brief(connection, &parent, pending, true)
+}
+
+struct Consolidated {
+    chat_id: String,
+    depth: Option<u32>,
 }
 
 impl LtmStore {
-    fn next_consolidation(&self) -> Result<Option<Parent>> {
-        Ok(self.connection.query_row(
-            "SELECT f.fact_id,f.clock_key,f.source_ref,f.chat_id,f.content,f.topic,f.clock_stage,
-                    f.clock_depth,f.evidence_json,s.timestamp_ms,s.message_seq
-             FROM ltm_attributed_facts f JOIN ltm_sources s ON s.source_ref=f.source_ref
-             WHERE f.consolidate_after_ms <= ?1 AND f.status='active'
-             ORDER BY f.consolidate_after_ms,f.fact_id DESC LIMIT 1",
-            [chrono::Utc::now().timestamp_millis()], read_parent,
-        ).optional()?)
-    }
-
-    fn nearby_parent(&self, newer: &Parent) -> Result<Option<Parent>> {
-        if newer.depth >= MAX_DEPTH
-            || !newer
-                .evidence
-                .iter()
-                .any(|passage| passage.source_ref == newer.source_ref)
-        {
-            return Ok(None);
-        }
-        let query = fts_query(
-            &terms(&format!(
-                "{} {}",
-                newer.topic.as_deref().unwrap_or(""),
-                newer.content
-            ))
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join(" "),
-        );
-        let mut stmt = self.connection.prepare(
-            "SELECT f.fact_id,f.clock_key,f.source_ref,f.chat_id,f.content,f.topic,f.clock_stage,
-                    f.clock_depth,f.evidence_json,s.timestamp_ms,s.message_seq
-             FROM ltm_attributed_facts f JOIN ltm_sources s ON s.source_ref=f.source_ref
-             WHERE f.fact_id<?1 AND f.clock_key IS NOT NULL AND f.clock_depth<?2 AND f.source_ref<>?3
-               AND (f.clock_key=?4 OR (f.topic=?5 AND f.topic<>'') OR f.fact_id IN
-                    (SELECT rowid FROM ltm_fts WHERE ltm_fts MATCH ?6))
-             ORDER BY (f.clock_key=?4) DESC,(f.topic=?5) DESC,f.fact_id DESC LIMIT 96"
-        )?;
-        let rows = stmt.query_map(
-            params![
-                newer.id,
-                MAX_DEPTH,
-                newer.source_ref,
-                newer.key,
-                newer.topic,
-                query.unwrap_or_else(|| "\"pluto-unmatched-token\"".into())
-            ],
-            read_parent,
-        )?;
-        let mut best = None;
-        let mut best_score = 0;
-        for row in rows {
-            let older = row?;
-            let score = similarity(&older, newer);
-            if score > best_score {
-                best = Some(older);
-                best_score = score;
-            }
-        }
-        Ok(best)
-    }
-
-    fn finish_consolidation(
-        &mut self,
-        newer: &Parent,
-        candidate: Option<(&Parent, &ExtractedFact)>,
-    ) -> Result<bool> {
+    fn consolidate_once(&mut self, now: i64) -> Result<Option<Consolidated>> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let done = transaction.execute(
-            "UPDATE ltm_facts SET consolidate_after_ms=NULL
-             WHERE fact_id=?1 AND consolidate_after_ms IS NOT NULL AND status='active'",
-            [newer.id],
+        let Some(pending) = next_pending(&transaction, now)? else {
+            return Ok(None);
+        };
+        let mut candidate = build_pending(&transaction, &pending)?;
+        if candidate.as_ref().is_none_or(|brief| brief.depth == 1)
+            && let Some(backfill) = historical_prefix(&transaction, &pending, now)?
+            && !duplicate_brief(&transaction, &backfill)?
+        {
+            candidate = Some(backfill);
+        }
+        transaction.execute(
+            "UPDATE ltm_facts SET consolidate_after_ms=NULL WHERE fact_id=?1",
+            [pending.id],
         )?;
-        let mut saved = false;
-        if let Some((older, fact)) = candidate.filter(|_| done > 0) {
-            let depth = older.depth.max(newer.depth) + 1;
-            let key = format!("connection-{}-{}", older.id, newer.id);
-            let inserted = transaction.execute(
-                "INSERT OR IGNORE INTO ltm_facts(
-                    chat_id,source_seq_start,source_seq_end,fact_key,category,topic,content,
-                    confidence,extraction_version,created_at_ms,source_ref,layer,evidence_json,
-                    clock_key,clock_stage,clock_depth,older_fact_id,newer_fact_id)
-                 SELECT chat_id,source_seq_start,source_seq_end,?1,'context',topic,?2,1.0,
-                    extraction_version,?3,source_ref,'durable',?4,?1,clock_stage,?5,?6,fact_id
-                 FROM ltm_facts WHERE fact_id=?7",
-                params![
-                    key,
-                    fact.content,
-                    chrono::Utc::now().timestamp_millis(),
-                    serde_json::to_string(&fact.evidence)?,
-                    depth,
-                    older.id,
-                    newer.id
-                ],
-            )?;
-            if inserted > 0 {
-                super::link_fact_evidence(
-                    &transaction,
-                    transaction.last_insert_rowid(),
-                    &fact.evidence,
-                )?;
-                saved = true;
+        let mut depth = None;
+        if let Some(brief) = candidate {
+            let mut covered = active_subsets(&transaction, &brief)?;
+            if brief.older.depth > 0 {
+                covered.push(brief.older.id);
+            }
+            if insert_brief(&transaction, &brief, now, true)?.is_some() {
+                for predecessor in covered {
+                    transaction.execute(
+                        "UPDATE ltm_facts SET status='superseded',consolidate_after_ms=NULL
+                          WHERE fact_id=?1 AND clock_depth>0",
+                        [predecessor],
+                    )?;
+                }
+                depth = Some(brief.depth);
             }
         }
         transaction.commit()?;
-        Ok(saved)
+        Ok(Some(Consolidated {
+            chat_id: pending.chat_id,
+            depth,
+        }))
     }
 
     pub(super) fn clock_connections(&self) -> Result<Vec<ClockConnection>> {
         let mut stmt = self.connection.prepare(
-            "SELECT f.clock_key,a.clock_key,b.clock_key,f.content,f.clock_depth
+            "SELECT f.clock_key,a.clock_key,b.clock_key,f.content,f.clock_depth,f.fact_id,f.source_ref
              FROM ltm_attributed_facts f
              JOIN ltm_attributed_facts a ON a.fact_id=f.older_fact_id
              JOIN ltm_attributed_facts b ON b.fact_id=f.newer_fact_id
-             WHERE f.status='active' AND f.clock_key NOT LIKE 'verified-setting-%' ORDER BY f.clock_depth,f.fact_id DESC LIMIT 96",
+             WHERE f.status='active' AND b.status='active' AND f.clock_key NOT LIKE 'verified-setting-%'
+             ORDER BY f.clock_depth,f.fact_id DESC LIMIT 96",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ClockConnection {
@@ -241,384 +656,44 @@ impl LtmStore {
                 newer_key: row.get(2)?,
                 content: row.get(3)?,
                 depth: row.get(4)?,
+                recall_reference: format!(
+                    "fact:{}:{}",
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, String>(6)?
+                ),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Proposal {
-    content: String,
-    older_id: String,
-    newer_id: String,
-}
-
-fn render_parent(parent: &Parent, prefix: &str) -> String {
-    use std::fmt::Write as _;
-    let mut text = format!("SUMMARY: {}\n", literal_prompt_text(&parent.content));
-    for (index, passage) in parent.evidence.iter().enumerate() {
-        writeln!(
-            text,
-            "[{prefix}{}] {}",
-            index + 1,
-            literal_prompt_text(&passage.quote)
-        )
-        .expect("writing to a String");
-    }
-    text
-}
-
-fn evidence_for<'a>(parent: &'a Parent, prefix: &str, id: &str) -> Option<&'a LtmEvidence> {
-    let index = id
-        .strip_prefix(prefix)?
-        .parse::<usize>()
-        .ok()?
-        .checked_sub(1)?;
-    parent.evidence.get(index)
-}
-
-fn resolve_proposal(proposal: Proposal, older: &Parent, newer: &Parent) -> Option<ExtractedFact> {
-    let content = proposal.content.trim().to_owned();
-    if content.is_empty()
-        || content.len() > 1_000
-        || contains_secret_marker(&content)
-        || [older, newer]
-            .iter()
-            .any(|parent| normalize_node_key(&parent.content) == normalize_node_key(&content))
-    {
-        return None;
-    }
-    let older_quote = evidence_for(older, "A", &proposal.older_id)?;
-    let newer_quote = evidence_for(newer, "B", &proposal.newer_id)?;
-    let claim_terms = terms(&content);
-    let earlier_terms = terms(&older_quote.quote);
-    let later_terms = terms(&newer_quote.quote);
-    if newer_quote.source_ref != newer.source_ref
-        || older_quote.source_ref == newer_quote.source_ref
-        || earlier_terms.is_disjoint(&claim_terms)
-        || !later_terms
-            .difference(&earlier_terms)
-            .any(|term| claim_terms.contains(term))
-    {
-        return None;
-    }
-    Some(connection_fact(
-        newer,
-        content,
-        vec![newer_quote.clone(), older_quote.clone()],
-    ))
-}
-
-fn connection_fact(newer: &Parent, content: String, evidence: Vec<LtmEvidence>) -> ExtractedFact {
-    ExtractedFact {
-        key: newer.key.clone(),
-        category: "context".into(),
-        hidden_layers: Vec::new(),
-        entity: None,
-        topic: newer.topic.clone(),
-        content,
-        source_ref: newer.source_ref.clone(),
-        active_evidence_id: String::new(),
-        supporting_evidence_ids: Vec::new(),
-        evidence,
-        stage: newer.stage,
-        expected_previous_content: None,
-        verified_retract: false,
-    }
-}
-
-fn verified_timeline(older: &Parent, newer: &Parent) -> Option<ExtractedFact> {
-    if older.depth != 0
-        || newer.depth != 0
-        || !precedes(older, newer)
-        || !same_topic(older, newer)
-        || terms(&older.content)
-            .intersection(&terms(&newer.content))
-            .count()
-            < 2
-    {
-        return None;
-    }
-    let content = format!(
-        "Earlier: {} Latest update: {}",
-        older.content, newer.content
-    );
-    if content.len() > 1_000 || contains_secret_marker(&content) {
-        return None;
-    }
-    // Preserve each verified statement verbatim and carry its original evidence.
-    // The ordering comes from the source records, without a new causal claim.
-    let mut evidence = newer.evidence.clone();
-    for passage in &older.evidence {
-        if !evidence.contains(passage) {
-            evidence.push(passage.clone());
-        }
-    }
-    Some(connection_fact(newer, content, evidence))
-}
-
-async fn synthesize(
-    client: &reqwest::Client,
-    inference: &InferenceCoordinator,
-    older: &Parent,
-    newer: &Parent,
-    trace: &Trace,
-) -> Result<Option<ExtractedFact>> {
-    let earlier = render_parent(older, "A");
-    let later = render_parent(newer, "B");
-    for attempt in 1..=2 {
-        let correction = if attempt == 1 {
-            ""
-        } else {
-            "The previous proposal was not supported. Use concrete words from the later passage for the latest action and status. Connect that action to the original earlier event. If you cannot, return [].\n"
-        };
-        let document = format!("LATER\n{later}\nEARLIER\n{earlier}\n{correction}");
-        let prompt = ltm_prompt(
-            "Connect two memories about the same named subject when the original passages support one useful summary. Lead with the specific later action and its reported status. Relate it to the earlier event. Preserve any supported caveat that changes the status. A pending action does not establish completion. Omit unsupported causes or claims that a blocker was resolved. Return [] when there is no supported connection. Otherwise return one JSON object in an array with content, older_id from EARLIER, and newer_id from LATER.",
-            "LATER is the current update. EARLIER is the memory it may connect to. Use summaries to identify the subject and original passages as evidence.",
-            &document,
-        );
-        let body = json!({
-            "prompt": prompt, "n_predict": 192, "temperature": 0, "stream": false, "cache_prompt": false,
-            "json_schema": {
-                "type": "array", "maxItems": 1,
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "content": {"type": "string", "minLength": 1, "maxLength": 1000},
-                        "older_id": {"type": "string", "enum": (1..=older.evidence.len()).map(|i| format!("A{i}")).collect::<Vec<_>>()},
-                        "newer_id": {"type": "string", "enum": newer.evidence.iter().enumerate()
-                            .filter(|(_, passage)| passage.source_ref == newer.source_ref)
-                            .map(|(i, _)| format!("B{}", i + 1)).collect::<Vec<_>>()}
-                    },
-                    "required": ["content", "older_id", "newer_id"], "additionalProperties": false
-                }
-            }
-        });
-        let permit = inference.acquire_ltm().await?;
-        if tokenize_count(client, body["prompt"].as_str().unwrap_or_default(), true).await?
-            > LTM_PROMPT_TOKENS
-        {
-            return Ok(None);
-        }
-        let output = model_output(
-            client,
-            body,
-            &newer.source_ref,
-            attempt,
-            "consolidation",
-            trace,
-        )
-        .await;
-        drop(permit);
-        let output = match output {
-            Ok(output) => output,
-            Err(ExtractFailure::Transient(error)) => return Err(error),
-            Err(ExtractFailure::ModelOutput(_)) => continue,
-        };
-        let Ok(mut proposals) = serde_json::from_str::<Vec<Proposal>>(&output) else {
-            continue;
-        };
-        if proposals.is_empty() {
-            return Ok(None);
-        }
-        if proposals.len() != 1 {
-            continue;
-        }
-        if let Some(fact) = resolve_proposal(proposals.remove(0), older, newer) {
-            let _permit = inference.acquire_ltm().await?;
-            if verify_fact(client, &fact, trace, attempt, None).await? {
-                return Ok(Some(fact));
-            }
-        }
-        trace.record(
-            "ltm_connection_proposal_rejected",
-            || json!({"source_ref":newer.source_ref,"attempt":attempt}),
-        );
-    }
-    Ok(None)
-}
-
 pub(super) async fn process_one(
     database: &Path,
-    client: &reqwest::Client,
-    inference: &InferenceCoordinator,
+    _client: &reqwest::Client,
+    _inference: &InferenceCoordinator,
     log: &LogSender,
     progress: &StdMutex<LtmProgress>,
 ) -> Result<()> {
     let path = database.to_owned();
-    let work = tokio::task::spawn_blocking(move || {
-        let store = LtmStore::open(&path)?;
-        let Some(newer) = store.next_consolidation()? else {
-            return Ok::<_, anyhow::Error>(None);
-        };
-        let older = store.nearby_parent(&newer)?;
-        Ok(Some((older, newer)))
+    *progress.lock().unwrap() = LtmProgress::Consolidating;
+    let result = tokio::task::spawn_blocking(move || {
+        LtmStore::open(&path)?.consolidate_once(chrono::Utc::now().timestamp_millis())
     })
-    .await??;
-    let Some((older, newer)) = work else {
-        return Ok(());
-    };
-
-    let trace = Trace::new(Some(log.clone()), Some(&newer.chat_id)).with_payload_capture(false);
-    let result = if let Some(older) = &older {
-        *progress.lock().unwrap() = LtmProgress::Consolidating;
-        synthesize(client, inference, older, &newer, &trace).await
-    } else {
-        Ok(None)
-    };
+    .await;
     *progress.lock().unwrap() = LtmProgress::Idle;
-    let path = database.to_owned();
-    match result {
-        Ok(fact) => {
-            let mut used_timeline = false;
-            let fact = fact.or_else(|| {
-                let timeline = verified_timeline(older.as_ref()?, &newer)?;
-                used_timeline = true;
-                Some(timeline)
-            });
-            let candidate_exists = older.is_some();
-            let saved = tokio::task::spawn_blocking(move || {
-                let candidate = older.as_ref().zip(fact.as_ref());
-                LtmStore::open(&path)?.finish_consolidation(&newer, candidate)
-            })
-            .await??;
-            if candidate_exists {
-                trace.record(
-                    if saved {
-                        "ltm_connection_saved"
-                    } else {
-                        "ltm_connection_rejected"
-                    },
-                    || json!({"method": if used_timeline { "verified_timeline" } else { "model" }}),
-                );
-            }
-        }
-        Err(error) => {
-            trace.record("ltm_consolidation_retry", || json!({"failure_kind":batch_failure_kind(&error),"retry_after_ms":RETRY_DELAY_MS}));
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                LtmStore::open(&path)?.connection.execute(
-                    "UPDATE ltm_facts SET consolidate_after_ms=?1 WHERE fact_id=?2 AND consolidate_after_ms IS NOT NULL",
-                    params![chrono::Utc::now().timestamp_millis() + RETRY_DELAY_MS, newer.id],
-                )?;
-                Ok(())
-            }).await??;
-        }
+    if let Some(saved) = result?? {
+        let trace = Trace::new(Some(log.clone()), Some(&saved.chat_id)).with_payload_capture(false);
+        trace.record(
+            if saved.depth.is_some() {
+                "ltm_connection_saved"
+            } else {
+                "ltm_connection_rejected"
+            },
+            || json!({"method":"verified_timeline","depth":saved.depth}),
+        );
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn day_ten_connection_preserves_both_memories_and_exact_quotes() -> Result<()> {
-        let directory = std::env::temp_dir().join(format!("pluto-day-ten-{}", std::process::id()));
-        std::fs::create_dir(&directory)?;
-        let result = (|| {
-            let path = directory.join("ltm.sqlite");
-            let mut store = LtmStore::open(&path)?;
-            let texts = [
-                "The Day 10 advent video was blocked because Activity Studio was unresponsive.",
-                "The Day 10 advent video request was re-staged and is awaiting import.",
-            ];
-            let mut history = ChatHistory::default();
-            for text in texts {
-                history.push("user", text.into());
-            }
-            store.store_sources("day-ten", 2, render_sources(&history, "day-ten", 0, 2))?;
-            for (index, key) in ["day-10-blocker", "day-10-restaging"]
-                .into_iter()
-                .enumerate()
-            {
-                let source_ref = format!("day-ten:message:{index}");
-                let mut spans = Vec::new();
-                label_passage(&mut spans, &source_ref, texts[index], true);
-                let output = json!([{
-                    "key": key, "category": "project_fact", "entity": null,
-                    "topic": "Day 10 advent video", "content": texts[index],
-                    "active_evidence_id": "S1", "supporting_evidence_ids": [],
-                    "hidden_layers": [], "stage": "progress"
-                }]);
-                let facts = parse_facts(&output.to_string(), &spans, &source_ref)?;
-                store.commit_batch("day-ten", index, index + 1, facts, index + 1, vec![])?;
-                if index == 0 {
-                    let first = store
-                        .next_consolidation()?
-                        .context("Expected first memory")?;
-                    assert!(store.nearby_parent(&first)?.is_none());
-                    assert!(!store.finish_consolidation(&first, None)?);
-                }
-            }
-
-            let newer = store.next_consolidation()?.context("Expected new memory")?;
-            let older = store
-                .nearby_parent(&newer)?
-                .context("Expected Studio blocker")?;
-            let timeline = verified_timeline(&older, &newer)
-                .context("Expected the two verified milestones")?;
-            assert_eq!(
-                timeline.content,
-                format!("Earlier: {} Latest update: {}", texts[0], texts[1])
-            );
-            assert_eq!(timeline.evidence.len(), 2);
-            assert!(verified_timeline(&newer, &older).is_none());
-            let sentence = "The Day 10 advent video was re-staged after the unresponsive Studio blocked it. The replacement is awaiting import.";
-            assert!(
-                resolve_proposal(
-                    Proposal {
-                        content: sentence.into(),
-                        older_id: "B1".into(),
-                        newer_id: "B1".into()
-                    },
-                    &older,
-                    &newer
-                )
-                .is_none()
-            );
-            assert!(resolve_proposal(Proposal {
-                content: "Activity Studio was unresponsive and the Day 10 advent video was blocked.".into(),
-                older_id: "A1".into(), newer_id: "B1".into()
-            }, &older, &newer).is_none());
-            let fact = resolve_proposal(
-                Proposal {
-                    content: sentence.into(),
-                    older_id: "A1".into(),
-                    newer_id: "B1".into(),
-                },
-                &older,
-                &newer,
-            )
-            .context("Expected distinct sources")?;
-            assert!(store.finish_consolidation(&newer, Some((&older, &fact)))?);
-            assert!(!store.finish_consolidation(&newer, Some((&older, &fact)))?);
-            let tree = store.explorer_tree()?;
-            assert_eq!(tree.topics.len(), 2);
-            assert_eq!(tree.connections.len(), 1);
-            let connection = &tree.connections[0];
-            assert_eq!(connection.depth, 1);
-            assert_eq!(connection.older_key, "day-10-blocker");
-            assert_eq!(connection.newer_key, "day-10-restaging");
-            let detail = store.clock_topic(&connection.key, 0)?;
-            assert_eq!(detail.versions[0].content, sentence);
-            assert_eq!(detail.versions[0].evidence[0].quote, texts[1]);
-            assert_eq!(detail.versions[0].evidence[1].quote, texts[0]);
-            assert_eq!(detail.parents.len(), 2);
-            assert_eq!(detail.parents[0].content, texts[0]);
-            assert_eq!(detail.parents[1].content, texts[1]);
-            assert!(
-                store
-                    .search("Day 10 advent video", None, None, 10, false)?
-                    .iter()
-                    .any(|fact| fact.content == sentence)
-            );
-            assert!(store.next_consolidation()?.is_none());
-            Ok(())
-        })();
-        std::fs::remove_dir_all(directory)?;
-        result
-    }
-}
+mod tests;

@@ -382,7 +382,7 @@ Open the printed HTTPS URL on the phone. For a custom web port, replace `18094` 
 
 Run `plutovm memory-ui` to open an SSH tunnel to the guest's loopback web server. Open `http://127.0.0.1:18093` on the Mac. To use a different local port, pass it to the command. Keep the tunnel running while you browse.
 
-The explorer shows LTM topics, versions, and their source messages. It searches SQLite without a model call. **Memory logs** shows STM and LTM events from the current and previous diagnostics files, including recorded request and response bodies.
+The Memory Clock's outer ring shows dated archive records from oldest to newest on each page. Undated imports are available separately. The inner rings group subjects and briefs by relationship, not time. Open a brief, then **Parent memories** or **Original sources**, to trace it to the original records even if a point moves on the clock. The explorer reads SQLite without calling the chat model. **Memory logs** shows STM and LTM events from the current and previous diagnostics files, including recorded request and response bodies.
 
 **Failed extraction chunks** shows newly recorded failures when the model cannot
 return valid extraction or verification output after retries. The archive is

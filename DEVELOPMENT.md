@@ -135,3 +135,55 @@ shortcut. It also checks paraphrased questions, pending updates, and disabled
 memory. The fixture verifies routing and payloads, not the quality of arbitrary
 model responses. Test the chosen main model in a disposable Pluto VM before
 releasing it to other users.
+
+### Recall the memory clock from inside out
+
+Start a normal `recall_memory` query with a focused subject phrase. The tool
+tries compact, attributed inner links before individual facts. The first
+reply contains short briefs, not archive excerpts, and returns both
+`parent_references` and `source_references`. Only sufficiently focused
+matches are eligible; a weak match falls back to first-layer facts or raw
+archive search.
+
+Pass an exact `recall_reference` or `parent_references` entry as the next
+call's `reference` to open that precise stored fact version. Pass a
+`source_references` entry to open the original attributed message or tool
+record directly. The `fact:<id>:<source_ref>` handle binds the fact to its
+source instead of resolving whichever version happens to be current. An
+explicit `include_sources: true` still supports a broad archive lookup.
+
+Opening a link is read-only. Source timestamps, archive order, and the
+existing extraction/consolidation loop are unchanged. Depth controls which
+search results are considered first; it is not confidence or proof of a
+current outcome. Test the tool path and deeper provenance traversal with:
+
+```sh
+cargo test --locked --lib day_ten_connection_preserves_both_memories_and_exact_quotes
+cargo test --locked --lib tv_depth_two_keeps_three_archive_pointers_after_reopen
+```
+
+### Full memory clock: write, links, and Explorer
+
+The outer archive remains ordered by source chronology. The Explorer's inner
+rings are grouped by subject, not by time; moving a displayed marker never
+changes its source ID. The clock reads the archive a page at a time; timestamp
+ties use the stable archive order, and undated sources are shown separately.
+
+Before model extraction, LTM collects earlier nearby user messages, focused
+older archive matches, and original citations reached through related verified
+facts. This bounded evidence search does not create facts. The active message
+still has to support the new claim, and the same model input limit applies.
+Related archive text cannot turn an intent into a purchase. Unambiguous
+verified settings retain their existing exact version history rather than
+acquiring speculative abstractions.
+
+The inner worker can add a bounded, source-backed brief as new related facts
+arrive. The Explorer and the chat recall tool follow parent links outward to
+the literal messages; they do not depend on visual position. To check a catch-up
+write and recall through the full worker, start the usual local memory model and run:
+
+```sh
+cargo test --locked --test memory_clock_ingestion -- --ignored --nocapture
+```
+
+This is a functional regression test, not a LongMemEval-S accuracy claim.

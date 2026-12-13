@@ -540,8 +540,8 @@ async fn memory_page(State(web): State<Arc<Web>>, method: Method, uri: Uri) -> H
         (
             &Method::GET,
             "/" | "/logs" | "/api/tree" | "/api/topic" | "/api/node" | "/api/ltm-progress"
-            | "/api/source" | "/api/sources" | "/api/search" | "/api/logs" | "/api/health"
-            | "/api/ltm-failures",
+            | "/api/source" | "/api/sources" | "/api/brief" | "/api/search" | "/api/logs"
+            | "/api/health" | "/api/ltm-failures",
         ) => true,
         (&Method::POST, "/api/logs/clear" | "/api/ltm-retry") => true,
         _ => false,

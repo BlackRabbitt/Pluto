@@ -226,7 +226,7 @@ pub async fn chat_with_memory(
         ""
     };
     let long_term_guidance = if config.long_term_memory && config.ltm_store_path.is_some() {
-        "When asked about information from prior chats or stored memory, use relevant LTM evidence before answering. If sufficient verified evidence is not already supplied, use recall_memory to look up that specific subject. Distinguish current facts from past versions and raw archived messages. Do not invent a fact or citation if recall does not establish it. "
+        "When asked about information from prior chats or stored memory, use relevant LTM evidence before answering. If sufficient verified evidence is not already supplied, use recall_memory with focused subject keywords. Read a relevant inner brief first; if insufficient, follow its exact parent or original-source references rather than starting another broad search. Distinguish current facts from past versions and raw archived messages. Do not invent a fact or citation if recall does not establish it. "
     } else {
         ""
     };

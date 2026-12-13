@@ -207,12 +207,42 @@ async fn handle_memory_explorer_request(
                 }
                 _ => MemoryHttpResponse::error("A valid topic key is required.")?,
             },
+            "/api/brief" => {
+                let handle = parameters
+                    .get("ref")
+                    .filter(|r| r.len() <= 512)
+                    .and_then(|r| r.strip_prefix("fact:"))
+                    .and_then(|r| r.split_once(':'))
+                    .and_then(|(id, source)| {
+                        id.parse::<i64>()
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .map(|id| (id, source))
+                    });
+                match handle {
+                    Some((id, source)) if !source.is_empty() => match long_term::recall_clock_fact(
+                        database.to_owned(),
+                        id,
+                        source.to_owned(),
+                    )
+                    .await?
+                    {
+                        Some(brief) => MemoryHttpResponse::json(&brief)?,
+                        None => MemoryHttpResponse::error("Memory brief was not found.")?,
+                    },
+                    _ => MemoryHttpResponse::error("A valid memory brief reference is required.")?,
+                }
+            }
             "/api/sources" => {
                 let offset = parameters
                     .get("offset")
                     .and_then(|value| value.parse::<usize>().ok())
                     .unwrap_or(0);
-                let sources = long_term::list_sources(database.to_owned(), offset, 30).await?;
+                let sources = if parameters.get("order").is_some_and(|s| s == "asc") {
+                    long_term::list_clock_sources(database.to_owned(), offset, 30).await?
+                } else {
+                    long_term::list_sources(database.to_owned(), offset, 30).await?
+                };
                 MemoryHttpResponse::json(&sources)?
             }
             "/api/search" => {
@@ -567,6 +597,27 @@ mod memory_log_tests {
                 assert_eq!(topic["versions"][0]["current"], true);
                 assert_eq!(topic["versions"][1]["stage"], "intent");
                 assert_eq!(topic["versions"][1]["current"], false);
+                {
+                    let db = rusqlite::Connection::open(&explorer.database)?;
+                    db.execute_batch(
+                        "INSERT INTO ltm_sources(source_ref,chat_id,message_seq,source_kind,role,timestamp_ms,content,updated_at_ms)
+                         VALUES ('fixture:message:2','fixture',2,'message','user',200,'I bought the TV.',200),
+                                ('fixture:message:0','fixture',0,'message','user',100,'I am shopping for a TV.',100),
+                                ('undated:message:0','undated',0,'message','user',NULL,'Undated import.',200);
+                         UPDATE ltm_facts SET source_ref='fixture:message:2' WHERE fact_key='outcome';"
+                    )?;
+                }
+                let sources = fetch("GET /api/sources?order=asc HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+                let page: Value = serde_json::from_str(sources.split_once("\r\n\r\n").context("sources body")?.1)?;
+                assert_eq!(page["sources"][0]["source_ref"],"fixture:message:0");
+                assert_eq!(page["sources"][1]["source_ref"],"fixture:message:2");
+                assert_eq!(page["sources"][2]["source_ref"],"undated:message:0");
+                let brief = fetch("GET /api/brief?ref=fact%3A2%3Afixture%3Amessage%3A2 HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+                let value: Value = serde_json::from_str(brief.split_once("\r\n\r\n").context("brief body")?.1)?;
+                assert_eq!(value["content"],"Bought a TV");
+                assert_eq!(value["source_references"][0],"fixture:message:2");
+                let bad = fetch("GET /api/brief?ref=fact%3A2%3Afixture%3Amessage%3A0 HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+                assert!(bad.contains("Memory brief was not found"));
                 let progress = fetch("GET /api/ltm-progress HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
                 assert!(progress.contains(r#""state":"disabled""#));
                 let rejected = fetch("POST /api/logs/clear HTTP/1.1\r\nHost: localhost\r\nOrigin: http://example.org\r\n\r\n").await?;

@@ -20,7 +20,10 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+mod clock_neighborhood;
+mod clock_recall;
 mod consolidation;
+pub use clock_recall::{recall_clock_fact, recall_inner};
 mod recovery;
 mod verified_reply;
 pub use verified_reply::{VerifiedMemoryEvidence, verified_memory_evidence};
@@ -244,6 +247,7 @@ pub struct LtmSourceHit {
     pub preview: String,
 }
 
+#[derive(Clone)]
 struct SourceChunk {
     timestamp_ms: Option<i64>,
     chat_id: String,
@@ -1298,7 +1302,7 @@ fn surrounding_conversation(
         .saturating_sub(MAX_CONTEXT_MESSAGES_PER_SIDE)
         .max(messages.start);
     let last =
-        (center + MAX_CONTEXT_MESSAGES_PER_SIDE + 1).min(messages.start + messages.messages.len());
+        (center + usize::from(chunk.is_tool_result)).min(messages.start + messages.messages.len());
     let mut neighbors: Vec<_> = (first..last)
         .filter(|&index| index != center || chunk.is_tool_result)
         .collect();
@@ -1901,12 +1905,19 @@ async fn extract(
     let mut feedback = None;
     let related_query = source_search_query(source);
     let database = settings.with_file_name("ltm_store.sqlite");
-    let chat = chat_id.to_owned();
-    let before = chunk.timestamp_ms;
-    let related_sources = tokio::task::spawn_blocking(move || {
-        LtmStore::open(&database)?.related_sources(&related_query, &chat, before)
+    let active = chunk.clone();
+    let neighborhood = tokio::task::spawn_blocking(move || {
+        LtmStore::open(&database)?.clock_neighborhood(&related_query, &active)
     })
     .await??;
+    trace.record("ltm_clock_neighborhood", || {
+        json!({
+            "source_ref": source_ref,
+            "archive_matches": neighborhood.archive_candidates,
+            "linked_matches": neighborhood.linked_candidates,
+            "selected_sources": neighborhood.excerpts.len()
+        })
+    });
     for pass in 0..=MAX_OUTPUT_RETRIES {
         if !Config::load_from(settings)?.long_term_memory {
             return Ok(Extraction::Disabled);
@@ -1919,7 +1930,7 @@ async fn extract(
             feedback.as_deref(),
             pass + 1,
             trace,
-            &related_sources,
+            &neighborhood.excerpts,
         )
         .await;
         drop(permit);
@@ -2079,7 +2090,7 @@ async fn extract_once(
         );
         let prompt = ltm_prompt(
             "Extract only reusable memories supported by the active source. Return [] for routine commands, generic summaries, and unsupported claims. Use a stable key based on the named subject and purpose. Keep dates and lifecycle stages out of the key. Use standing for a persistent fact, intent for a plan, progress for a meaningful step, and outcome for a reported completion or abandonment. A user request or an assistant promise alone supports intent. A user or assistant report can support an attributed outcome when it explicitly says what happened. Name the subject in the claim. Include an explicit caveat that changes future recall as a short second sentence and cite its passage. Set active_evidence_id from ACTIVE SOURCE. Cite up to two distinct additional passages in supporting_evidence_ids when they support a detail. Use hidden_layers for optional supported detail or return an empty array. Omit credentials. Return the JSON array only.",
-            "ACTIVE SOURCE shows what changed and who reported it. NEARBY MESSAGES and PRIOR RELATED SOURCES clarify the subject or support details. Choose the topic from the named subject in the evidence.",
+            "ACTIVE SOURCE shows what changed and who reported it. NEARBY MESSAGES and PRIOR RELATED SOURCES are earlier evidence: use them for continuity only when they concern the same subject. A shared name alone is not proof of the same subject. Never promote a prior plan into a completed outcome.",
             &document,
         );
         let tokens = tokenize_count(client, &prompt, true)
@@ -2356,20 +2367,6 @@ async fn verify_extracted(
         }
     }
     Ok(verified)
-}
-
-async fn verify_fact(
-    client: &reqwest::Client,
-    fact: &ExtractedFact,
-    trace: &Trace,
-    attempt: u32,
-    active_role: Option<&str>,
-) -> Result<bool> {
-    match verify_fact_checked(client, fact, trace, attempt, active_role).await {
-        Ok(verdict) => Ok(verdict),
-        Err(ExtractFailure::ModelOutput(_)) => Ok(false),
-        Err(ExtractFailure::Transient(error)) => Err(error),
-    }
 }
 
 async fn verify_fact_checked(
@@ -3297,60 +3294,6 @@ impl LtmStore {
             .context("Could not read LTM source detail")
     }
 
-    fn related_sources(
-        &self,
-        query: &str,
-        chat_id: &str,
-        before: Option<i64>,
-    ) -> Result<Vec<(String, String)>> {
-        let Some(before) = before else {
-            return Ok(Vec::new());
-        };
-        let filtered = query
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|word| word.chars().count() >= 3 || word.eq_ignore_ascii_case("tv"))
-            .filter(|word| {
-                !matches!(
-                    word.to_ascii_lowercase().as_str(),
-                    "the"
-                        | "and"
-                        | "for"
-                        | "this"
-                        | "that"
-                        | "with"
-                        | "can"
-                        | "you"
-                        | "was"
-                        | "have"
-                        | "what"
-                        | "one"
-                        | "need"
-                        | "want"
-                        | "found"
-                        | "would"
-                        | "from"
-                        | "then"
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let Some(query) = fts_query(&filtered) else {
-            return Ok(Vec::new());
-        };
-        let mut statement = self.connection.prepare(
-            "SELECT s.source_ref,substr(s.content,1,640)
-             FROM ltm_source_fts JOIN ltm_sources s ON s.source_id=ltm_source_fts.rowid
-             WHERE ltm_source_fts MATCH ?1 AND s.chat_id<>?2 AND s.timestamp_ms<?3
-               AND s.source_kind='message' AND s.role='user'
-             ORDER BY bm25(ltm_source_fts),s.timestamp_ms DESC LIMIT ?4",
-        )?;
-        let rows = statement.query_map(
-            params![query, chat_id, before, RELATED_SOURCE_LIMIT],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     fn search_sources(&self, query: &str, limit: usize) -> Result<Vec<LtmSourceHit>> {
         let Some(match_query) = fts_query(query) else {
             return Ok(Vec::new());
@@ -3389,18 +3332,28 @@ impl LtmStore {
             .context("Could not search LTM source archive")
     }
 
-    fn list_sources(&self, offset: usize, limit: usize) -> Result<LtmSourcePage> {
+    fn list_sources(
+        &self,
+        offset: usize,
+        limit: usize,
+        chronological: bool,
+    ) -> Result<LtmSourcePage> {
         let total: usize = usize::try_from(self.connection.query_row(
             "SELECT COUNT(*) FROM ltm_sources",
             [],
             |row| row.get::<_, i64>(0),
         )?)?;
         let limit = limit.clamp(1, 100);
-        let mut statement = self.connection.prepare(
+        let order = if chronological {
+            "timestamp_ms IS NULL, timestamp_ms ASC, source_id ASC"
+        } else {
+            "timestamp_ms DESC, source_id DESC"
+        };
+        let mut statement = self.connection.prepare(&format!(
             "SELECT source_ref,chat_id,message_seq,source_kind,role,timestamp_ms,
                     tool_call_id,tool_name,tool_action,tool_status,substr(content,1,700)
-             FROM ltm_sources ORDER BY timestamp_ms DESC,source_id DESC LIMIT ?1 OFFSET ?2",
-        )?;
+             FROM ltm_sources ORDER BY {order} LIMIT ?1 OFFSET ?2"
+        ))?;
         let sources = statement
             .query_map(
                 params![i64::try_from(limit)?, i64::try_from(offset)?],
@@ -3658,6 +3611,18 @@ impl LtmStore {
         limit: usize,
         include_legacy: bool,
     ) -> Result<Vec<LtmFact>> {
+        self.search_at_depth(query, topic, layer, limit, include_legacy, false)
+    }
+
+    fn search_at_depth(
+        &self,
+        query: &str,
+        topic: Option<&str>,
+        layer: Option<&str>,
+        limit: usize,
+        include_legacy: bool,
+        outer_only: bool,
+    ) -> Result<Vec<LtmFact>> {
         let Some(match_query) = fts_query(query) else {
             return Ok(Vec::new());
         };
@@ -3665,7 +3630,7 @@ impl LtmStore {
             "SELECT f.category,f.entity,f.topic,f.content,f.confidence,f.chat_id,f.source_seq_start,f.source_seq_end,f.source_ref,f.layer,f.hierarchy_json,f.node_id,s.timestamp_ms,f.hidden_layers_json,f.evidence_json,f.clock_key,f.clock_stage,f.status,f.clock_depth
              FROM ltm_fts JOIN ltm_attributed_facts f ON f.fact_id=ltm_fts.rowid
              LEFT JOIN ltm_sources s ON s.source_ref=f.source_ref
-             WHERE ltm_fts MATCH ?1 AND f.status='active' AND (?2 IS NULL OR lower(f.topic)=lower(?2)) AND (?3 IS NULL OR f.layer=?3) AND (?5 OR f.clock_key IS NOT NULL)
+             WHERE ltm_fts MATCH ?1 AND f.status='active' AND (?2 IS NULL OR lower(f.topic)=lower(?2)) AND (?3 IS NULL OR f.layer=?3) AND (?5 OR f.clock_key IS NOT NULL) AND (NOT ?6 OR f.clock_depth=0)
              ORDER BY bm25(ltm_fts),COALESCE(s.timestamp_ms,f.created_at_ms) DESC,f.fact_id DESC LIMIT ?4",
         )?;
         let rows = statement.query_map(
@@ -3674,7 +3639,8 @@ impl LtmStore {
                 topic,
                 layer,
                 i64::try_from(limit.min(10))?,
-                include_legacy
+                include_legacy,
+                outer_only
             ],
             read_ltm_fact,
         )?;
@@ -4047,6 +4013,29 @@ pub async fn search(
     search_layer(path, query, topic, None, limit).await
 }
 
+pub async fn search_outer_facts(
+    path: PathBuf,
+    query: String,
+    topic: Option<String>,
+    limit: usize,
+) -> Result<Vec<LtmFact>> {
+    tokio::task::spawn_blocking(move || {
+        let mut results = LtmStore::open(&path)?.search_at_depth(
+            &query,
+            topic.as_deref(),
+            None,
+            limit,
+            false,
+            true,
+        )?;
+        for fact in &mut results {
+            omit_old_detail(fact);
+        }
+        Ok(results)
+    })
+    .await?
+}
+
 pub async fn search_durable(path: PathBuf, query: String, limit: usize) -> Result<Vec<LtmFact>> {
     search_layer(path, query, None, Some("durable"), limit).await
 }
@@ -4067,6 +4056,18 @@ pub async fn explorer_tree(path: PathBuf) -> Result<LtmExplorerTree> {
     tokio::task::spawn_blocking(move || LtmStore::open(&path)?.explorer_tree()).await?
 }
 
+fn omit_old_detail(fact: &mut LtmFact) {
+    let timestamp = fact
+        .observed_at_utc
+        .as_deref()
+        .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
+        .map(|date| date.timestamp_millis());
+    if detail_is_old(timestamp) {
+        fact.hidden_layers.clear();
+        fact.hierarchy.clear();
+    }
+}
+
 async fn search_layer(
     path: PathBuf,
     query: String,
@@ -4078,15 +4079,7 @@ async fn search_layer(
         let mut facts =
             LtmStore::open(&path)?.search(&query, topic.as_deref(), layer, limit, false)?;
         for fact in &mut facts {
-            let timestamp = fact
-                .observed_at_utc
-                .as_deref()
-                .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
-                .map(|date| date.timestamp_millis());
-            if detail_is_old(timestamp) {
-                fact.hidden_layers.clear();
-                fact.hierarchy.clear();
-            }
+            omit_old_detail(fact);
         }
         Ok(facts)
     })
@@ -4115,7 +4108,17 @@ pub async fn search_sources(
 }
 
 pub async fn list_sources(path: PathBuf, offset: usize, limit: usize) -> Result<LtmSourcePage> {
-    tokio::task::spawn_blocking(move || LtmStore::open(&path)?.list_sources(offset, limit)).await?
+    tokio::task::spawn_blocking(move || LtmStore::open(&path)?.list_sources(offset, limit, false))
+        .await?
+}
+
+pub async fn list_clock_sources(
+    path: PathBuf,
+    offset: usize,
+    limit: usize,
+) -> Result<LtmSourcePage> {
+    tokio::task::spawn_blocking(move || LtmStore::open(&path)?.list_sources(offset, limit, true))
+        .await?
 }
 
 pub async fn clear(path: PathBuf, settings: PathBuf) -> Result<()> {
@@ -4491,10 +4494,13 @@ mod context_tests {
             &mut spans,
         );
         assert!(context.starts_with("[message 1"));
-        assert!(context.contains("[message 9"));
-        assert!(!context.contains("[message 10"));
+        assert!(context.contains("[message 4"));
+        assert!(
+            !context.contains("[message 6"),
+            "later events cannot support an earlier fact"
+        );
         assert!(!context.contains("[message 5"));
-        assert!(context.find("[message 4").unwrap() < context.find("[message 6").unwrap());
+        assert!(context.find("[message 3").unwrap() < context.find("[message 4").unwrap());
         assert_eq!(spans[0].evidence.source_ref, "test:message:1");
 
         let small_context =

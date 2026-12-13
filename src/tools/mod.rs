@@ -307,16 +307,16 @@ impl<'a> ToolSet<'a> {
         if self.config.vm_tools && self.config.long_term_memory {
             tools.push(function(
                 "recall_memory",
-                "Recall current long-term memories with a focused query. Use a topic:<key> reference to see earlier versions of a topic, a node:<id> reference to expand a hierarchy branch, or a source reference to read the original record. Set include_sources when the user asks for archived details. Archived messages and tool results are attributed records, not user confirmation. Never present an assistant message as a fact confirmed by the user.",
+                "Recall a compact inner brief first with focused subject keywords. If you need detail, pass a returned parent_references value to read a supporting memory or a source_references value to read the original record. Do not broaden the search while a relevant pointer is available. Briefs link evidence; they do not prove an unreported outcome. Use a topic:<key> reference to see earlier versions of a topic, a node:<id> reference to expand a hierarchy branch, or a source reference to read the original record. Set include_sources when the user asks for archived details. Archived messages and tool results are attributed records, not user confirmation. Never present an assistant message as a fact confirmed by the user.",
                 json!({
                     "type":"object",
                     "properties":{
                         "query":{"type":"string","description":"Optional focused keywords or topic phrase for related facts."},
-                        "reference":{"type":"string","description":"Exact recall_reference from short-term memory."},
+                        "reference":{"type":"string","description":"Exact recall_reference, parent reference, or original source reference returned by memory."},
                         "topic":{"type":"string","description":"Optional exact topic filter."},
                         "limit":{"type":"integer","minimum":1,"maximum":10,"default":5},
                         "offset":{"type":"integer","minimum":0,"description":"Next version or source character offset, depending on the reference."},
-                        "include_sources":{"type":"boolean","description":"Include matching original records alongside current memories."},
+                        "include_sources":{"type":"boolean","description":"Search the archive directly when there is no usable reference or the user explicitly asks for a broad archive search."},
                         "source_chars":{"type":"integer","minimum":1,"maximum":4000,"default":1200}
                     },
                     "additionalProperties":false
@@ -600,6 +600,16 @@ impl<'a> ToolSet<'a> {
             .context("Long-term memory store is unavailable")?;
         let mut response = serde_json::Map::new();
         if let Some(reference) = query.reference {
+            if let Some(rest) = reference.strip_prefix("fact:") {
+                let (id, source) = rest
+                    .split_once(':')
+                    .context("Invalid memory fact reference")?;
+                let id = id.parse::<i64>().context("Invalid memory fact ID")?;
+                let fact = long_term::recall_clock_fact(path, id, source.to_string())
+                    .await?
+                    .context("Memory fact reference was not found")?;
+                return Ok(json!({"memory":fact}).to_string());
+            }
             if let Some(key) = reference.strip_prefix("topic:") {
                 ensure!(!key.is_empty(), "Invalid LTM topic reference");
                 let offset = query.offset.unwrap_or_default();
@@ -638,7 +648,33 @@ impl<'a> ToolSet<'a> {
         let Some(text) = text else {
             return Ok(serde_json::Value::Object(response).to_string());
         };
-        let facts = long_term::search(path.clone(), text.to_owned(), query.topic, limit).await?;
+        if !query.include_sources && response.is_empty() {
+            let hits =
+                long_term::recall_inner(path.clone(), text.to_owned(), query.topic.clone(), limit)
+                    .await?;
+            let mut memories = Vec::new();
+            for hit in hits {
+                memories.push(hit);
+                let payload =
+                    json!({"layer":"inner","memories":memories,"source_matches":[]}).to_string();
+                if payload.len() > 1800
+                    || long_term::count_tokens(&payload)
+                        .await
+                        .is_ok_and(|n| n > 500)
+                {
+                    memories.pop();
+                    break;
+                }
+            }
+            if !memories.is_empty() {
+                return Ok(
+                    json!({"layer":"inner","memories":memories,"source_matches":[]}).to_string(),
+                );
+            }
+        }
+        let facts =
+            long_term::search_outer_facts(path.clone(), text.to_owned(), query.topic, limit)
+                .await?;
         let sources = if query.include_sources || facts.is_empty() {
             long_term::search_sources(path, text.to_owned(), 3).await?
         } else {

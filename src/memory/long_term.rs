@@ -22,6 +22,8 @@ use tokio::sync::mpsc;
 
 mod consolidation;
 mod recovery;
+mod verified_reply;
+pub use verified_reply::direct_verified_reply;
 
 pub use consolidation::ClockConnection;
 pub use recovery::{FailurePage, ReplayRequest};
@@ -1555,6 +1557,26 @@ const VERIFIED_FIELDS: &[&str] = &[
     "snapshot retention",
 ];
 
+fn verified_retention_key(project: &str, field: &str) -> String {
+    format!(
+        "verified-setting-project-{}-{}",
+        project.to_ascii_lowercase().replace(' ', "-"),
+        field.replace(' ', "-")
+    )
+}
+
+fn valid_verified_project(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 48
+        && name.split(' ').all(|word| {
+            !word.is_empty()
+                && !["and", "or", "project"]
+                    .iter()
+                    .any(|blocked| word.eq_ignore_ascii_case(blocked))
+                && word.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
 fn verified_setting_candidate<'a>(
     role: &str,
     active: &'a str,
@@ -1571,17 +1593,6 @@ fn verified_setting_candidate<'a>(
         }
         let v = v.parse::<u16>().ok()?;
         (v <= 3650).then_some(v)
-    }
-    fn valid_project(name: &str) -> bool {
-        !name.is_empty()
-            && name.len() <= 48
-            && name.split(' ').all(|word| {
-                !word.is_empty()
-                    && !["and", "or", "project"]
-                        .iter()
-                        .any(|blocked| word.eq_ignore_ascii_case(blocked))
-                    && word.bytes().all(|b| b.is_ascii_alphanumeric())
-            })
     }
     // An attributed withdrawal of an explicit old value is a compare-and-set
     // operation. Preserve the quote and leave the archive intact.
@@ -1600,7 +1611,7 @@ fn verified_setting_candidate<'a>(
             .or_else(|| rest.split_once(" setting for Project "))?;
         let field = field.replace('-', " ");
         let field = *VERIFIED_FIELDS.iter().find(|f| **f == field)?;
-        if !valid_project(project) {
+        if !valid_verified_project(project) {
             return None;
         }
         return Some((project, field, None, Some(day_count(days)?)));
@@ -1644,7 +1655,7 @@ fn verified_setting_candidate<'a>(
             (" retains snapshots for ", "snapshot retention"),
         ] {
             if let Some((project, tail)) = text.split_once(phrase)
-                && valid_project(project)
+                && valid_verified_project(project)
             {
                 return Some((
                     project,
@@ -1664,7 +1675,7 @@ fn verified_setting_candidate<'a>(
             .strip_suffix("'s")
             .or_else(|| project.strip_suffix("’s"))
             .unwrap_or(project);
-        if !valid_project(project) {
+        if !valid_verified_project(project) {
             continue;
         }
         if retract.is_some() && tail.is_empty() && !correction {
@@ -1712,11 +1723,7 @@ fn explicit_retention_setting(
     let (project, field, days, prior) = verified_setting_candidate(role, active)?;
     let content = |days| format!("Project {project} {field} is {days} days.");
     Some(ExtractedFact {
-        key: format!(
-            "verified-setting-project-{}-{}",
-            project.to_ascii_lowercase().replace(' ', "-"),
-            field.replace(' ', "-")
-        ),
+        key: verified_retention_key(project, field),
         category: "project_fact".into(),
         hidden_layers: Vec::new(),
         entity: Some(format!("Project {project}")),

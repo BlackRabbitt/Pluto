@@ -765,16 +765,34 @@ impl Service {
         );
         let mut config = self.runtime_config()?;
         config.desktop_packages = desktop_packages;
-        config.model_connection()?;
-        ensure!(
-            !config
-                .models
-                .profile(config.models.mode)
-                .name
-                .trim()
-                .is_empty(),
-            "Set a model name in Pluto VM settings"
-        );
+        let direct_answer = if config.long_term_memory
+            && selection
+                .as_ref()
+                .is_none_or(|selection| selection.skills.is_empty() && selection.mcp.is_empty())
+        {
+            long_term::direct_verified_reply(
+                self.long_term.database_path(),
+                &prompt,
+                path.and_then(|path| ChatStore::chat_id(path))
+                    .map(str::to_owned),
+                history.messages(),
+            )
+            .await
+        } else {
+            None
+        };
+        if direct_answer.is_none() {
+            config.model_connection()?;
+            ensure!(
+                !config
+                    .models
+                    .profile(config.models.mode)
+                    .name
+                    .trim()
+                    .is_empty(),
+                "Set a model name in Pluto VM settings"
+            );
+        }
 
         history.push("user", prompt);
         let entry = store.save(path.map(PathBuf::as_path), &history)?;
@@ -823,8 +841,14 @@ impl Service {
             },
         )
         .await?;
-        let answer = self
-            .run_turn(
+        let answer = if let Some(answer) = direct_answer {
+            trace.record(
+                "verified_memory_reply",
+                || serde_json::json!({"model_called": false}),
+            );
+            Ok(answer)
+        } else {
+            self.run_turn(
                 config,
                 messages,
                 selection.unwrap_or_default(),
@@ -835,7 +859,8 @@ impl Service {
                 output,
                 &mut memory,
             )
-            .await;
+            .await
+        };
         trace.record(
             "turn_finished",
             || serde_json::json!({"reply_returned": answer.is_ok()}),
@@ -1135,3 +1160,6 @@ enum Pending {
     Retry(oneshot::Sender<()>),
     Package(oneshot::Sender<PackageOutcome>),
 }
+
+#[cfg(test)]
+mod verified_reply_tests;

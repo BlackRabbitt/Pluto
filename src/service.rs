@@ -803,7 +803,6 @@ impl Service {
         drop(capture);
         let mut memory = history.turn_memory();
         memory.verified_memory = verified_memory;
-        let mut start = 0;
         let short_term_enabled = config.short_term_memory;
         let long_term_enabled = config.long_term_memory;
         if short_term_enabled {
@@ -814,7 +813,6 @@ impl Service {
                     self.short_term
                         .read(id, message_count, limit, &trace, 1_000)
             {
-                start = through_seq;
                 memory.history_offset = through_seq;
                 memory.short_term_context = Some(context);
             }
@@ -825,17 +823,20 @@ impl Service {
                 || serde_json::json!({"status": "disabled", "active_user_index": history.messages().len()}),
             );
         }
-        let messages = history.messages()[start..].to_vec();
-        write_message(
-            output,
-            &Response::History {
-                history,
-                chat_id: chat_id.clone(),
-                chats,
-                archived: Some(chat_summaries(archived)),
-            },
-        )
-        .await?;
+        let response = Response::History {
+            history,
+            chat_id: chat_id.clone(),
+            chats,
+            archived: Some(chat_summaries(archived)),
+        };
+        write_message(output, &response).await?;
+        let Response::History { history, .. } = response else {
+            unreachable!()
+        };
+        let total = history.messages().len();
+        let messages = history.into_turn_messages(&mut memory);
+        self.long_term
+            .note_turn(chat_id.clone(), memory.history_offset, total);
         let answer = self
             .run_turn(
                 config,

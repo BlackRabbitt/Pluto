@@ -54,7 +54,10 @@ pub struct McpToolId {
     pub name: String,
 }
 
+mod chat_history;
+
 pub struct ToolSet<'a> {
+    pub(crate) summarized_messages: Vec<(String, String)>,
     config: &'a Config,
     servers: Vec<RunningService<RoleClient, ()>>,
     remote: BTreeMap<String, RemoteTool>,
@@ -167,6 +170,7 @@ impl<'a> ToolSet<'a> {
         let skill_search =
             SearchStatistics::from_documents(skill_documents.iter().map(|(_, _, doc)| doc));
         let mut set = Self {
+            summarized_messages: Vec::new(),
             config,
             servers: Vec::new(),
             remote: BTreeMap::new(),
@@ -302,6 +306,9 @@ impl<'a> ToolSet<'a> {
                     "required":["package"],"additionalProperties":false
                 }),
             ));
+        }
+        if !self.summarized_messages.is_empty() {
+            tools.push(chat_history::definition(self.summarized_messages.len()));
         }
         #[cfg(unix)]
         if self.config.vm_tools && self.config.long_term_memory {
@@ -471,6 +478,10 @@ impl<'a> ToolSet<'a> {
                     .filter(|name| crate::packages::valid_package_name(name))
                     .map(str::to_owned),
             },
+            "read_chat_history" => ToolActivity {
+                name: "Chat history".into(),
+                action: Some("Read original messages".into()),
+            },
             "recall_memory" => ToolActivity {
                 name: "Long-term memory".into(),
                 action: Some("Search saved facts".into()),
@@ -513,6 +524,7 @@ impl<'a> ToolSet<'a> {
                 )
                 .await
             }
+            "read_chat_history" => chat_history::read(&self.summarized_messages, args),
             "find_skills" => self.find_skills(args),
             #[cfg(unix)]
             "recall_memory" => self.recall_memory(args).await,
@@ -648,6 +660,7 @@ impl<'a> ToolSet<'a> {
         let Some(text) = text else {
             return Ok(serde_json::Value::Object(response).to_string());
         };
+        let pending = long_term::coverage::pending_sources(path.clone(), text.to_owned()).await?;
         if !query.include_sources && response.is_empty() {
             let hits =
                 long_term::recall_inner(path.clone(), text.to_owned(), query.topic.clone(), limit)
@@ -656,7 +669,7 @@ impl<'a> ToolSet<'a> {
             for hit in hits {
                 memories.push(hit);
                 let payload =
-                    json!({"layer":"inner","memories":memories,"source_matches":[]}).to_string();
+                    json!({"layer":"inner","memories":memories,"source_matches":[],"pending_user_sources":pending}).to_string();
                 if payload.len() > 1800
                     || long_term::count_tokens(&payload)
                         .await
@@ -668,9 +681,12 @@ impl<'a> ToolSet<'a> {
             }
             if !memories.is_empty() {
                 return Ok(
-                    json!({"layer":"inner","memories":memories,"source_matches":[]}).to_string(),
+                    json!({"layer":"inner","memories":memories,"source_matches":[],"pending_user_sources":pending}).to_string(),
                 );
             }
+        }
+        if !pending.is_empty() {
+            response.insert("pending_user_sources".into(), json!(pending));
         }
         let facts =
             long_term::search_outer_facts(path.clone(), text.to_owned(), query.topic, limit)

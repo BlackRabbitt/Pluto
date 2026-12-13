@@ -18,7 +18,7 @@ impl Fixture {
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
         ));
         std::fs::create_dir(&root)?;
-        let db = root.join("ltm.sqlite");
+        let db = root.join("ltm_store.sqlite");
         let store = LtmStore::open(&db)?;
         Ok(Self { root, db, store })
     }
@@ -354,6 +354,12 @@ async fn depth_is_bounded_and_repeated_quotes_do_not_create_nodes() -> Result<()
     let briefs = f.store.clock_connections()?;
     assert_eq!(briefs.len(), 1);
     assert_eq!(briefs[0].depth, 3);
+    let layers = f.store.clock_layers()?;
+    assert_eq!(
+        layers.iter().map(|b| b.depth).collect::<BTreeSet<_>>(),
+        BTreeSet::from([1, 2, 3])
+    );
+    assert_eq!(layers.len(), 3);
     assert_eq!(briefs[0].content.matches(stages[3]).count(), 1);
     Ok(())
 }
@@ -412,5 +418,303 @@ async fn same_batch_supersedes_raw_versions_but_backfills_two_levels() -> Result
     }
     assert_eq!(f.count("clock_depth>0")?, 2);
     assert_eq!(f.count("consolidate_after_ms IS NOT NULL")?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn synthesis_survives_restart_and_a_late_result_cannot_undo_a_correction() -> Result<()> {
+    let mut f = Fixture::new("patient")?;
+    let topic = "Harbor garden irrigation";
+    f.import(
+        "yard",
+        &[
+            (
+                100,
+                "user",
+                "Harbor garden irrigation needs a pump.",
+                topic,
+                "garden-pump",
+                topic,
+            ),
+            (
+                200,
+                "user",
+                "Harbor garden irrigation uses a solar pump.",
+                topic,
+                "pump-choice",
+                topic,
+            ),
+        ],
+    )?;
+    f.step().await?;
+    let reopened = LtmStore::open(&f.db)?;
+    let work = synthesis::next(&reopened.connection, i64::MAX)?.unwrap();
+    assert!(!synthesis::useful(
+        &work,
+        "Harbor garden irrigation uses a solar pump."
+    ));
+    let claim = Ok(Some(
+        "The Harbor garden irrigation pump requirement was met with a solar pump.".to_owned(),
+    ));
+    assert!(!synthesis::finish(
+        &mut f.store,
+        &work,
+        &Err(anyhow::anyhow!("offline")),
+        100
+    )?);
+    assert!(synthesis::next(&reopened.connection, 101)?.is_none());
+    assert!(synthesis::next(&reopened.connection, 300_101)?.is_some());
+    f.import(
+        "change",
+        &[(
+            300,
+            "user",
+            "Harbor garden irrigation now uses a hand pump.",
+            topic,
+            "pump-choice",
+            topic,
+        )],
+    )?;
+    assert!(!synthesis::finish(&mut f.store, &work, &claim, 400_000)?);
+    assert_eq!(f.count("content LIKE '%requirement was met%'")?, 0);
+    assert_eq!(
+        f.count("status='superseded' AND clock_key='pump-choice'")?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_synthesis_preserves_parents_and_searchable_history() -> Result<()> {
+    let mut f = Fixture::new("synthesis")?;
+    let topic = "Harbor garden irrigation";
+    f.import(
+        "yard",
+        &[
+            (
+                100,
+                "user",
+                "Harbor garden irrigation needs a pump.",
+                topic,
+                "garden-pump",
+                topic,
+            ),
+            (
+                200,
+                "user",
+                "Harbor garden irrigation uses a solar pump.",
+                topic,
+                "pump-choice",
+                topic,
+            ),
+        ],
+    )?;
+    f.step().await?;
+    let work = synthesis::next(&f.store.connection, i64::MAX)?.unwrap();
+    let before = f.store.clock_layers()?;
+    let text = "Harbor garden irrigation moved from planning to a solar pump.";
+    assert!(synthesis::finish(
+        &mut f.store,
+        &work,
+        &Ok(Some(text.into())),
+        100
+    )?);
+    let after = f.store.clock_layers()?;
+    assert_eq!(after[0].recall_reference, before[0].recall_reference);
+    assert_eq!(after[0].content, text);
+    assert!(synthesis::next(&f.store.connection, i64::MAX)?.is_none());
+    assert_eq!(
+        f.store.connection.query_row(
+            "SELECT COUNT(*) FROM ltm_fts WHERE ltm_fts MATCH 'planning'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn ring_wraps_and_nearness_alone_cannot_merge_subjects() -> Result<()> {
+    let mut f = Fixture::new("wrap")?;
+    let ids = f.import(
+        "ring",
+        &[
+            (
+                100,
+                "user",
+                "Alpha garden pump",
+                "Alpha garden",
+                "alpha",
+                "Alpha garden",
+            ),
+            (
+                200,
+                "user",
+                "Beta garden pump",
+                "Beta garden",
+                "beta",
+                "Beta garden",
+            ),
+            (
+                300,
+                "user",
+                "Gamma garden pump",
+                "Gamma garden",
+                "gamma",
+                "Gamma garden",
+            ),
+            (
+                150,
+                "user",
+                "Zulu garden pump",
+                "Zulu garden",
+                "zulu",
+                "Zulu garden",
+            ),
+        ],
+    )?;
+    let focus = load_parent(&f.store.connection, ids[0])?.unwrap();
+    let pool = candidate_pool(&f.store.connection, &focus)?;
+    assert_eq!(
+        pool.iter()
+            .take(2)
+            .map(|p| p.key.as_str())
+            .collect::<Vec<_>>(),
+        ["beta", "zulu"]
+    );
+    assert!(build_pending(&f.store.connection, &focus)?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn changing_topic_grows_beyond_three_and_recalls_every_original() -> Result<()> {
+    let mut f = Fixture::new("adaptive")?;
+    let topic = "Harbor garden irrigation";
+    let updates = [
+        "Measured the plot",
+        "Mapped the beds",
+        "Selected tubing",
+        "Installed valves",
+        "Tested pressure",
+        "Fixed a leak",
+    ];
+    let rows = updates
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (100 + i as i64, "user", *t, topic, "harbor-garden", topic))
+        .collect::<Vec<_>>();
+    f.import("yard", &rows)?;
+    f.step().await?;
+    let layers = f.store.clock_layers()?;
+    assert_eq!(layers.len(), 5);
+    assert_eq!(layers[0].depth, 5);
+    let reopened = LtmStore::open(&f.db)?;
+    let hits = reopened.clock_recall_inner("Harbor garden", None, 1)?;
+    assert_eq!(hits[0].source_references.len(), 6);
+    assert_eq!(hits[0].parent_references.len(), 2);
+    for _ in 0..4 {
+        f.step().await?
+    }
+    assert_eq!(f.count("clock_depth>0")?, 5);
+    Ok(())
+}
+mod evaluation;
+
+#[tokio::test]
+async fn newer_pending_source_accompanies_an_older_inner_hit() -> Result<()> {
+    let mut f = Fixture::new("lagging")?;
+    let topic = "Valley orchestra";
+    f.import(
+        "music",
+        &[
+            (
+                100,
+                "user",
+                "Valley orchestra rehearsal is Monday.",
+                topic,
+                "rehearsal",
+                topic,
+            ),
+            (
+                200,
+                "user",
+                "Valley orchestra rehearsal is Tuesday.",
+                topic,
+                "rehearsal",
+                topic,
+            ),
+        ],
+    )?;
+    f.step().await?;
+    let mut h = ChatHistory::default();
+    h.push("user", "Valley orchestra moved to Wednesday.".into());
+    f.store
+        .store_sources("news", 1, render_sources(&h, "news", 0, 1))?;
+    let config = Config {
+        vm_tools: true,
+        long_term_memory: true,
+        ltm_store_path: Some(f.db.clone()),
+        ..Config::default()
+    };
+    let tools = ToolSet::connect(&config, |_| {}).await;
+    let reply: serde_json::Value = serde_json::from_str(
+        &tools
+            .call("recall_memory", json!({"query":"Valley orchestra"}))
+            .await?,
+    )?;
+    assert_eq!(reply["layer"], "inner");
+    assert_eq!(
+        reply["pending_user_sources"][0]["source_reference"],
+        "news:message:0"
+    );
+    Ok(())
+}
+
+#[test]
+fn semantic_candidates_include_disjoint_prior_claims_but_no_future_messages() -> Result<()> {
+    let mut f = Fixture::new("paraphrase")?;
+    f.import(
+        "boat",
+        &[
+            (
+                100,
+                "user",
+                "I reserved the overnight ferry from Dover to Calais.",
+                "Ferry booking",
+                "boat",
+                "Ferry booking",
+            ),
+            (
+                500,
+                "user",
+                "I got a refund.",
+                "Later refund",
+                "refund",
+                "Later refund",
+            ),
+        ],
+    )?;
+    let chunk = SourceChunk {
+        timestamp_ms: Some(200_000),
+        chat_id: "trip".into(),
+        source_ref: "trip:message:0".into(),
+        message_seq: 0,
+        is_tool_result: false,
+        char_start: 0,
+        text: "HEADER\nMy nocturnal Channel sailing was cancelled.".into(),
+    };
+    assert!(
+        f.store
+            .clock_neighborhood(&source_search_query(&chunk.text), &chunk)?
+            .excerpts
+            .is_empty()
+    );
+    assert_eq!(f.store.semantic_candidates(&chunk, &[])?.len(), 1);
+    assert!(
+        f.store
+            .semantic_candidates(&chunk, &[("boat:message:0".into(), String::new())])?
+            .is_empty()
+    );
     Ok(())
 }

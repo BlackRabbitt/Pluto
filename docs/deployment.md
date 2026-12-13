@@ -382,6 +382,8 @@ Open the printed HTTPS URL on the phone. For a custom web port, replace `18094` 
 
 Run `plutovm memory-ui` to open an SSH tunnel to the guest's loopback web server. Open `http://127.0.0.1:18093` on the Mac. To use a different local port, pass it to the command. Keep the tunnel running while you browse.
 
+**What Pluto received** shows message ranges for the last interactive chat turn since service startup. The short-term summary boundary stays fixed for that turn while the long-term processing count updates. The model receives later messages automatically and can request earlier originals from the same chat. A processed message may have produced no durable fact.
+
 The Memory Clock's outer ring shows dated archive records from oldest to newest on each page. Undated imports are available separately. The inner rings group subjects and briefs by relationship, not time. Open a brief, then **Parent memories** or **Original sources**, to trace it to the original records even if a point moves on the clock. The explorer reads SQLite without calling the chat model. **Memory logs** shows STM and LTM events from the current and previous diagnostics files, including recorded request and response bodies.
 
 **Failed extraction chunks** shows newly recorded failures when the model cannot

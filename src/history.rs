@@ -39,6 +39,7 @@ pub struct TurnMemory {
     pub short_term_context: Option<String>,
     pub verified_memory: Option<crate::memory::long_term::VerifiedMemoryEvidence>,
     pub history_offset: usize,
+    pub summarized_messages: Vec<(String, String)>,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -101,6 +102,7 @@ impl ChatHistory {
             short_term_context: None,
             verified_memory: None,
             history_offset: 0,
+            summarized_messages: Vec::new(),
         }
     }
 
@@ -108,6 +110,23 @@ impl ChatHistory {
         self.tool_runs
             .get(&message_index)
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// Move the summarized prefix into on-demand storage, retaining the current
+    /// user message even if a stale snapshot claims to cover the entire chat.
+    pub fn into_turn_messages(mut self, memory: &mut TurnMemory) -> Vec<(String, String)> {
+        let cut = memory.history_offset;
+        if cut == 0 || cut >= self.messages.len() || memory.short_term_context.is_none() {
+            if cut != 0 {
+                memory.short_term_context = None;
+            }
+            memory.history_offset = 0;
+            memory.summarized_messages.clear();
+            return self.messages;
+        }
+        let visible = self.messages.split_off(cut);
+        memory.summarized_messages = self.messages;
+        visible
     }
 
     pub fn messages(&self) -> &[(String, String)] {

@@ -1,8 +1,9 @@
 //! Bounded inward summaries built from already attributed original evidence.
 use super::*;
+mod synthesis;
 use std::collections::BTreeSet;
+pub(super) use synthesis::tick;
 
-const MAX_DEPTH: u32 = 3;
 const MAX_PARENT_CANDIDATES: i64 = 96;
 const MAX_EVIDENCE: usize = 12;
 const MAX_BRIEF_BYTES: usize = 420;
@@ -12,6 +13,9 @@ const MAX_VISIBLE_TOPIC_BYTES: usize = 80;
 #[derive(Clone, Debug, Serialize)]
 pub struct ClockConnection {
     pub key: String,
+    pub current: bool,
+    pub older_source: String,
+    pub newer_source: String,
     pub older_key: String,
     pub newer_key: String,
     pub content: String,
@@ -131,18 +135,6 @@ fn compatible(left: &Parent, right: &Parent) -> bool {
         .zip(rt.as_ref())
         .is_some_and(|(a, b)| a == b && distinctive(a));
     let same_key = left.key == right.key && !left.key.is_empty();
-    if left.chat_id == right.chat_id {
-        // Extraction already resolved a stable lifecycle key. It is local to
-        // this thread; a short subject such as "TV" is not cross-chat proof.
-        return same_key || same_entity || same_topic;
-    }
-    if !(same_entity || same_topic) {
-        return false;
-    }
-
-    // Across chats, a generic model-supplied scope is insufficient: require
-    // that both original passages name the shared scope, or that one linked
-    // the other's original source explicitly during extraction.
     let explicit_link = left
         .evidence
         .iter()
@@ -151,6 +143,18 @@ fn compatible(left: &Parent, right: &Parent) -> bool {
             .evidence
             .iter()
             .any(|e| e.source_ref == left.source_ref);
+    if left.chat_id == right.chat_id {
+        // Extraction already resolved a stable lifecycle key. It is local to
+        // this thread; a short subject such as "TV" is not cross-chat proof.
+        return same_key || same_entity || same_topic || explicit_link;
+    }
+    if !(same_entity || same_topic) {
+        return false;
+    }
+
+    // Across chats, a generic model-supplied scope is insufficient: require
+    // that both original passages name the shared scope, or that one linked
+    // the other's original source explicitly during extraction.
     explicit_link
         || [
             same_entity.then_some(le.as_deref()).flatten(),
@@ -246,7 +250,7 @@ fn lineage(connection: &Connection, parent: &Parent) -> Result<Option<Vec<Parent
         parent,
         &mut BTreeSet::new(),
         &mut leaves,
-        MAX_DEPTH,
+        MAX_EVIDENCE as u32 - 1,
     )? {
         return Ok(None);
     }
@@ -276,11 +280,7 @@ fn prepare_brief(
     newer: &Parent,
     live: bool,
 ) -> Result<Option<Brief>> {
-    if older.depth >= MAX_DEPTH
-        || newer.depth != 0
-        || (live && !newer.active)
-        || !precedes(older, newer)
-    {
+    if newer.depth != 0 || (live && !newer.active) || !precedes(older, newer) {
         return Ok(None);
     }
     let (Some(mut leaves), Some(mut latest)) =
@@ -298,12 +298,17 @@ fn prepare_brief(
 fn assemble(older: &Parent, newer: &Parent, leaves: &[Parent]) -> Option<Brief> {
     let mut source_refs = BTreeSet::new();
     let mut unique_quotes = BTreeSet::new();
+    let mut assertions = BTreeSet::new();
     for leaf in leaves {
         let quote = primary(leaf)
             .expect("lineage validated primary source")
             .quote
             .trim();
-        if !source_refs.insert(&leaf.source_ref) || !unique_quotes.insert(normalize_node_key(quote))
+        if !assertions.insert((
+            leaf.stage.map(|s| s.as_str()),
+            normalize_node_key(&leaf.content),
+        )) || !source_refs.insert(&leaf.source_ref)
+            || !unique_quotes.insert(normalize_node_key(quote))
         {
             // Merely repeating an already supported observation is no abstraction.
             return None;
@@ -427,25 +432,89 @@ fn candidate_pool(connection: &Connection, pending: &Parent) -> Result<Vec<Paren
         return Ok(Vec::new());
     };
     let terminal = leaves.last().expect("valid lineage is nonempty");
-    let mut statement = connection.prepare(&format!(
-        "{SELECT_PARENT} WHERE f.fact_id<>?1 AND f.clock_depth<=?2
-          AND f.clock_key IS NOT NULL AND f.fact_key NOT LIKE 'retract:%'
-          AND (f.clock_key=?3 OR lower(f.topic)=lower(?4) OR lower(f.entity)=lower(?5))
-         ORDER BY f.clock_depth DESC,s.timestamp_ms DESC,s.message_seq DESC,f.fact_id DESC
-         LIMIT ?6"
-    ))?;
-    let rows = statement.query_map(
-        params![
-            pending.id,
-            MAX_DEPTH,
-            terminal.key,
-            terminal.topic,
-            terminal.entity,
-            MAX_PARENT_CANDIDATES
+    // Keep an independent budget for each route. A busy topic must not
+    // displace its immediate neighbors or a distant explicitly cited event.
+    let mut pool = Vec::new();
+    let mut seen = BTreeSet::from([pending.id, terminal.id]);
+    let mut gather = |filter: &str, args: &[&dyn rusqlite::ToSql]| -> Result<()> {
+        let mut stmt =
+            connection
+                .prepare(&format!(
+            "{SELECT_PARENT} WHERE f.clock_key IS NOT NULL AND f.fact_key NOT LIKE 'retract:%'
+              AND {filter}"))?;
+        for row in stmt.query_map(args, read_parent)? {
+            let item = row?;
+            if seen.insert(item.id) {
+                pool.push(item)
+            }
+        }
+        Ok(())
+    };
+    gather(
+        "(f.clock_key=?1 OR lower(f.topic)=lower(?2) OR lower(f.entity)=lower(?3))
+        ORDER BY s.timestamp_ms DESC,s.message_seq DESC,f.fact_id DESC LIMIT ?4",
+        &[
+            &terminal.key,
+            &terminal.topic,
+            &terminal.entity,
+            &MAX_PARENT_CANDIDATES,
         ],
-        read_parent,
     )?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    gather(
+        "f.chat_id=?1 AND f.clock_depth=0 AND s.message_seq BETWEEN ?2-3 AND ?2+3
+        ORDER BY abs(s.message_seq-?2),f.fact_id LIMIT 16",
+        &[&terminal.chat_id, &terminal.message_seq],
+    )?;
+    if let Some(query) = fts_query(&terminal.content) {
+        gather(
+            "f.fact_id IN (SELECT rowid FROM ltm_fts WHERE ltm_fts MATCH ?1 ORDER BY rank LIMIT 16)",
+            &[&query],
+        )?;
+    }
+    gather(
+        "f.fact_id IN (SELECT other.fact_id FROM ltm_fact_sources mine
+            JOIN ltm_fact_sources other USING(source_id) WHERE mine.fact_id=?1
+            ORDER BY other.fact_id DESC LIMIT 16)",
+        &[&terminal.id],
+    )?;
+    order_neighbors(terminal, &mut pool);
+    Ok(pool)
+}
+
+// The ring is a local projection, never a stored address. Inspect both sides
+// of the focus, including the seam. A failed match can fall through to the
+// wider neighborhood. Exact links and chronology are checked separately.
+fn order_neighbors(focus: &Parent, pool: &mut [Parent]) {
+    let position = |p: &Parent| {
+        (
+            scope(p.topic.as_deref()),
+            scope(p.entity.as_deref()),
+            p.observed_at_ms,
+            p.message_seq,
+            p.id,
+        )
+    };
+    let mut ring: Vec<_> = pool
+        .iter()
+        .filter(|p| p.depth == focus.depth)
+        .map(position)
+        .collect();
+    ring.push(position(focus));
+    ring.sort_unstable();
+    let i = ring.iter().position(|p| p.4 == focus.id).unwrap();
+    let adjacent = [
+        ring[(i + ring.len() - 1) % ring.len()].4,
+        ring[(i + 1) % ring.len()].4,
+    ];
+    pool.sort_by_key(|p| {
+        std::cmp::Reverse((
+            p.depth,
+            adjacent.contains(&p.id),
+            p.observed_at_ms,
+            p.message_seq,
+            p.id,
+        ))
+    });
 }
 
 fn repeats_previous(connection: &Connection, candidate: &Parent, pool: &[Parent]) -> Result<bool> {
@@ -516,13 +585,19 @@ fn insert_brief(
          FROM ltm_facts WHERE fact_id=?7 AND clock_depth=0 AND (NOT ?10 OR status='active')",
         params![
             key, brief.content, now, serde_json::to_string(&brief.evidence)?, brief.depth,
-            brief.older.id, brief.newer.id, (live && brief.depth < MAX_DEPTH).then_some(now),
+            brief.older.id, brief.newer.id, (live && brief.evidence.len() < MAX_EVIDENCE).then_some(now),
             if live { "active" } else { "superseded" }, live,
         ],
     )?;
     if inserted > 0 {
         let id = connection.last_insert_rowid();
         super::link_fact_evidence(connection, id, &brief.evidence)?;
+        if live {
+            connection.execute(
+                "INSERT INTO ltm_synthesis(fact_id,due_ms) VALUES(?1,?2)",
+                params![id, now],
+            )?;
+        }
         return load_parent(connection, id);
     }
     if live {
@@ -560,7 +635,7 @@ fn historical_prefix(connection: &Connection, pending: &Parent, now: i64) -> Res
     branches.sort_by_key(|leaf| (leaf.observed_at_ms, leaf.message_seq, leaf.id));
     let mut raw = vec![pending.clone()];
     for leaf in branches.into_iter().rev() {
-        if raw.len() > MAX_DEPTH as usize {
+        if raw.len() >= MAX_EVIDENCE {
             break;
         }
         if raw
@@ -640,18 +715,38 @@ impl LtmStore {
         }))
     }
 
-    pub(super) fn clock_connections(&self) -> Result<Vec<ClockConnection>> {
+    #[cfg(test)]
+    fn clock_connections(&self) -> Result<Vec<ClockConnection>> {
+        self.connections(false)
+    }
+
+    pub(super) fn clock_layers(&self) -> Result<Vec<ClockConnection>> {
+        self.connections(true)
+    }
+
+    fn connections(&self, include_parents: bool) -> Result<Vec<ClockConnection>> {
         let mut stmt = self.connection.prepare(
-            "SELECT f.clock_key,a.clock_key,b.clock_key,f.content,f.clock_depth,f.fact_id,f.source_ref
+            "WITH RECURSIVE visible(id) AS (
+                SELECT root.fact_id FROM ltm_attributed_facts root
+                JOIN ltm_attributed_facts latest ON latest.fact_id=root.newer_fact_id
+                WHERE root.status='active' AND latest.status='active'
+                UNION
+                SELECT p.older_fact_id FROM visible v JOIN ltm_attributed_facts p ON p.fact_id=v.id
+                WHERE ?1 AND p.clock_depth>1
+             )
+             SELECT f.clock_key,a.clock_key,b.clock_key,f.content,f.clock_depth,f.fact_id,f.source_ref,a.source_ref,f.status
              FROM ltm_attributed_facts f
              JOIN ltm_attributed_facts a ON a.fact_id=f.older_fact_id
              JOIN ltm_attributed_facts b ON b.fact_id=f.newer_fact_id
-             WHERE f.status='active' AND b.status='active' AND f.clock_key NOT LIKE 'verified-setting-%'
-             ORDER BY f.clock_depth,f.fact_id DESC LIMIT 96",
+             WHERE f.fact_id IN (SELECT id FROM visible) AND f.clock_key NOT LIKE 'verified-setting-%'
+             ORDER BY f.status,f.clock_depth,f.fact_id DESC LIMIT 288",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map([include_parents], |row| {
             Ok(ClockConnection {
                 key: row.get(0)?,
+                current: row.get::<_, String>(8)? == "active",
+                older_source: row.get(7)?,
+                newer_source: row.get(6)?,
                 older_key: row.get(1)?,
                 newer_key: row.get(2)?,
                 content: row.get(3)?,

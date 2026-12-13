@@ -120,7 +120,7 @@ impl LtmStore {
                  SELECT p.fact_id,t.hop+1 FROM tree t
                    JOIN ltm_attributed_facts f ON f.fact_id=t.id
                    JOIN ltm_attributed_facts p ON p.fact_id IN (f.older_fact_id,f.newer_fact_id)
-                  WHERE t.hop<3 AND p.fact_id<f.fact_id
+                  WHERE p.fact_id<f.fact_id
              ), sources(ref, hop) AS (
                  SELECT s.source_ref,t.hop FROM tree t
                    JOIN ltm_attributed_facts f ON f.fact_id=t.id
@@ -147,7 +147,7 @@ impl LtmStore {
         }))
     }
 
-    fn clock_recall_inner(
+    pub(super) fn clock_recall_inner(
         &self,
         query: &str,
         topic: Option<&str>,

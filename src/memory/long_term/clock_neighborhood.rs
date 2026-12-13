@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const BRANCH_LIMIT: i64 = 20;
 const EXCERPT_CHARS: usize = 520;
 
-fn anchors(text: &str) -> BTreeSet<String> {
+pub(super) fn anchors(text: &str) -> BTreeSet<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|s| s.chars().count() >= 3 || s.eq_ignore_ascii_case("tv"))
         .map(str::to_lowercase)

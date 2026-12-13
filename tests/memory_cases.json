@@ -1,0 +1,44 @@
+[
+  {
+    "name":"venue correction",
+    "messages":[
+      ["Harbor choir","choir","The Harbor choir rehearses at Linden Hall."],
+      ["Harbor orchestra","orchestra","The Harbor orchestra rehearses at Linden Hall."],
+      ["Harbor choir","choir","The Harbor choir moved rehearsal to Birch House."]
+    ],
+    "questions":[
+      {"query":"Harbor choir","expected":[2],"avoid":[1],"terms":["Birch"]},
+      {"query":"Harbor choir rehearsal","expected":[0,2],"avoid":[1],"terms":["Birch"]}
+    ]
+  },
+  {
+    "name":"paraphrase after interruption",
+    "messages":[
+      ["Coastal crossing","boat","I reserved the overnight ferry from Dover to Calais."],
+      ["City library","library","My library books are due Friday."],
+      ["Kitchen renovation","oven","We ordered an induction stove."],
+      ["Morning commute","rail","I need a monthly rail pass."],
+      ["Evening class","class","Photography class starts in May."],
+      ["Coastal crossing","boat","The nocturnal Channel sailing to France was cancelled."]
+    ],
+    "questions":[
+      {"query":"Coastal crossing","expected":[0,5],"avoid":[1,2,3,4],"terms":["cancelled"]},
+      {"query":"Dover Calais","expected":[0],"avoid":[3],"terms":["Dover"]}
+    ]
+  },
+  {
+    "name":"deep revision chain",
+    "messages":[
+      ["Orchard sensor","sensor","Orchard sensor sampling starts at 60 seconds."],
+      ["Orchard sensor","sensor","Orchard sensor sampling changed to 45 seconds."],
+      ["Orchard sensor","sensor","Orchard sensor sampling changed to 30 seconds."],
+      ["Orchard sensor","sensor","Orchard sensor sampling changed to 20 seconds."],
+      ["Orchard sensor","sensor","Orchard sensor sampling changed to 15 seconds."],
+      ["Orchard sensor","sensor","Orchard sensor sampling is now 10 seconds."]
+    ],
+    "questions":[
+      {"query":"Orchard sensor","expected":[0,5],"avoid":[],"terms":["10 seconds"]},
+      {"query":"Orchard sensor sampling","expected":[5],"avoid":[],"terms":["10 seconds"]}
+    ]
+  }
+]

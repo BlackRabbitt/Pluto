@@ -20,7 +20,8 @@ const tree = {
   source_count: 32, updated_at_ms: 1700000030000,
   topics: [topic('zebra','Zebra'),topic('bicycle-route','Bicycle route'),topic('bicycle-light','Bicycle light')],
   connections: [
-    {key:'bike-relationship',older_key:'bicycle-light',newer_key:'bicycle-route',content:'Both relate to the bicycle.',depth:1,recall_reference:parentBrief},
+    {key:'deep',depth:5,older_key:'bike-brief',newer_key:'bicycle-light',content:'Fifth level',recall_reference:'fact:9:chat:message:29'},
+    {key:'bike-relationship',older_source:archivedRef,current:false,older_key:'bicycle-light',newer_key:'bicycle-route',content:'Both relate to the bicycle.',depth:1,recall_reference:parentBrief},
     {key:'bike-brief',older_key:'bicycle-light',newer_key:'bike-relationship',content:'The bicycle route has new lighting.',depth:2,recall_reference:rootBrief},
   ],
 };
@@ -39,7 +40,7 @@ const tree = {
     const offset = Number(url.searchParams.get('offset'))||0;
     let data;
     if(url.pathname==='/api/tree') data=tree;
-    if(url.pathname==='/api/ltm-progress') data={state:'idle'};
+    if(url.pathname==='/api/ltm-progress') data={state:'idle',last_turn:{total:100,summarized:90,extracted:70}};
     if(url.pathname==='/api/sources'){
       assert.equal(url.searchParams.get('order'),'asc');
       data={offset,total:32,sources:Array.from({length:Math.min(30,32-offset)},(_,index)=>source(offset+index)),
@@ -48,8 +49,8 @@ const tree = {
     if(url.pathname==='/api/brief'){
       const ref=url.searchParams.get('ref');
       if([rootBrief,parentBrief].includes(ref)){
-        data={recall_reference:ref,depth:ref===rootBrief?2:1,stage:'standing',current:ref===rootBrief,
-          content:ref===rootBrief?'A preserved deep brief.':'The original fixed parent version.',
+        data={recall_reference:ref,depth:ref===rootBrief?2:1,stage:'standing',current:ref===rootBrief,observed_at_utc:source(30).observed_at_utc,
+          content:ref===rootBrief?'The bicycle route has new lighting.':'Both relate to the bicycle.',
           parent_references:ref===rootBrief?[parentBrief]:[],source_references:[archivedRef]};
       }
     }
@@ -69,6 +70,21 @@ const tree = {
     const errors=[];
     page.on('pageerror',error=>errors.push(error.message));
     await page.goto('http://127.0.0.1:'+server.address().port);
+    await page.getByText('71–90',{exact:true}).waitFor();
+    assert.deepEqual(await page.locator('#coverage b').allTextContents(),['1–70','71–90','91–100']);
+    await page.evaluate(()=>renderCoverage({total:6,summarized:2,extracted:5}));
+    assert.deepEqual(await page.locator('#coverage b').allTextContents(),['1–2','3–6']);
+    await page.evaluate(()=>renderCoverage({total:6,summarized:0,extracted:null}));
+    assert.deepEqual(await page.locator('#coverage b').allTextContents(),['1–6']);
+    await page.evaluate(()=>refreshLtmProgress());
+    const desktop=await browser.newPage({viewport:{width:1280,height:1040}});
+    await desktop.goto(page.url());
+    await desktop.locator('.archive-record').first().waitFor();
+    await desktop.locator('[data-brief="'+rootBrief+'"]').click();
+    await desktop.getByText('The bicycle route has new lighting.',{exact:true}).waitFor();
+    assert.equal(await desktop.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    if(process.env.PLUTO_CLOCK_PREVIEW)await desktop.screenshot({path:process.env.PLUTO_CLOCK_PREVIEW});
+    await desktop.close();
     const marks=page.locator('.archive-record');
     await marks.first().waitFor();
     assert.deepEqual(await marks.evaluateAll(nodes=>nodes.map(node=>node.dataset.source)),
@@ -76,18 +92,20 @@ const tree = {
     assert.deepEqual(await page.locator('[data-topic]').evaluateAll(nodes=>nodes.map(node=>node.dataset.topic)),
       ['bicycle-light','bicycle-route','zebra']);
 
+    assert.equal(await page.locator('[data-depth="5"]').count(),1);
     await page.locator('[data-brief="'+rootBrief+'"]').focus();
     await page.keyboard.press('Enter');
-    await page.getByText('A preserved deep brief.',{exact:true}).waitFor();
+    await page.getByText('The bicycle route has new lighting.',{exact:true}).waitFor();
     assert.equal(await page.evaluate(()=>document.activeElement.id),'detailTitle');
+    assert.equal(await page.locator('line.proof').count(),5);
     await page.getByRole('button',{name:'Open parent memory 1'}).click();
-    await page.getByText('The original fixed parent version.',{exact:true}).waitFor();
+    await page.getByText('Both relate to the bicycle.',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Open original source 1'}).click();
     await page.locator('pre').getByText('Verbatim source 0',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Back',exact:true}).click();
-    await page.getByText('The original fixed parent version.',{exact:true}).waitFor();
+    await page.getByText('Both relate to the bicycle.',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Back',exact:true}).click();
-    await page.getByText('A preserved deep brief.',{exact:true}).waitFor();
+    await page.getByText('The bicycle route has new lighting.',{exact:true}).waitFor();
 
     await page.locator('#archiveNext').click();
     await page.getByText('Verbatim source 31',{exact:true}).waitFor();

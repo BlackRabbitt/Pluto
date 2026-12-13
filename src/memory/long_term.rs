@@ -23,6 +23,8 @@ use tokio::sync::mpsc;
 mod clock_neighborhood;
 mod clock_recall;
 mod consolidation;
+pub mod coverage;
+mod semantic;
 pub use clock_recall::{recall_clock_fact, recall_inner};
 mod recovery;
 mod verified_reply;
@@ -34,6 +36,7 @@ pub use recovery::{FailurePage, ReplayRequest};
 const CONNECTION_SCHEMA_VERSION: i64 = 6;
 const RECOVERY_SCHEMA_VERSION: i64 = 7;
 const AUTHORITY_SCHEMA_VERSION: i64 = 8;
+const SYNTHESIS_SCHEMA_VERSION: i64 = 9;
 const ENDPOINT: &str = "http://127.0.0.1:18092";
 const MAX_BATCH: usize = 3;
 const MAX_SOURCE_BYTES: usize = 2_400;
@@ -398,6 +401,7 @@ struct LtmChatProgress {
 
 #[derive(Serialize)]
 pub struct LtmProgressResponse {
+    last_turn: Option<coverage::TurnCoverage>,
     #[serde(flatten)]
     status: LtmProgress,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -406,6 +410,7 @@ pub struct LtmProgressResponse {
 }
 
 pub struct LtmHarness {
+    last_turn: StdMutex<Option<(String, usize, usize)>>,
     chat_progress: tokio::sync::Mutex<Option<(Instant, LtmChatProgress)>>,
     progress: Arc<StdMutex<LtmProgress>>,
     queue: mpsc::Sender<Job>,
@@ -492,7 +497,7 @@ impl LtmHarness {
                 tokio::select! {
                     _ = consolidate.tick() => {
                         if Config::load_from(&worker_settings).is_ok_and(|config| config.long_term_memory)
-                            && let Err(error) = consolidation::process_one(&worker_database, &client, &inference, &worker_log, &worker_progress).await {
+                            && let Err(error) = consolidation::tick(&worker_database, &client, &inference, &worker_log, &worker_progress).await {
                                 eprintln!("LTM consolidation failed: {error:#}");
                             }
                     }
@@ -547,6 +552,7 @@ impl LtmHarness {
             }
         });
         Ok(Self {
+            last_turn: StdMutex::new(None),
             chat_progress: tokio::sync::Mutex::new(None),
             progress,
             queue,
@@ -564,6 +570,7 @@ impl LtmHarness {
     pub async fn progress(&self) -> Result<LtmProgressResponse> {
         if !Config::load_from(&self.settings)?.long_term_memory {
             return Ok(LtmProgressResponse {
+                last_turn: self.turn_coverage(false).await?,
                 status: LtmProgress::Disabled,
                 chats: None,
                 failed_chunks: 0,
@@ -601,6 +608,7 @@ impl LtmHarness {
             status = LtmProgress::NeedsAttention;
         }
         Ok(LtmProgressResponse {
+            last_turn: self.turn_coverage(true).await?,
             status,
             chats,
             failed_chunks,
@@ -1169,7 +1177,7 @@ fn archive_only_tool_result(source: &LtmSource) -> bool {
         return false;
     }
     match source.tool_name.as_deref() {
-        Some("find_tools" | "find_skills" | "recall_memory") => true,
+        Some("find_tools" | "find_skills" | "recall_memory" | "read_chat_history") => true,
         Some("terminal") if source.tool_status.as_deref() == Some("succeeded") => {
             let Ok(result) = serde_json::from_str::<serde_json::Value>(&source.content) else {
                 return false;
@@ -1386,170 +1394,6 @@ struct ExtractedFact {
     expected_previous_content: Option<String>,
     #[serde(skip)]
     verified_retract: bool,
-}
-
-// Keep explicit user statements extractive. Context can identify the episode,
-// but the wording of a milestone always comes from the current user message.
-fn explicit_purchase_milestone(
-    messages: MessageContext<'_>,
-    chunk: &SourceChunk,
-) -> Option<ExtractedFact> {
-    let (role, saved) = messages.get(chunk.message_seq)?;
-    let (_, active) = chunk.text.split_once('\n')?;
-    if chunk.is_tool_result
-        || role != "user"
-        || active != saved
-        || active.chars().count() > MAX_EVIDENCE_SPAN_CHARS
-    {
-        return None;
-    }
-    let text = active.trim();
-    if contains_secret_marker(text) {
-        return None;
-    }
-    let lower = text.to_ascii_lowercase();
-    let (stage, prefix, verb) = if lower.starts_with("i want to buy ") {
-        (MemoryStage::Intent, "i want to buy ", "wants to buy ")
-    } else if lower.starts_with("i plan to buy ") {
-        (MemoryStage::Intent, "i plan to buy ", "plans to buy ")
-    } else if lower.starts_with("i found ") && lower.contains("review") {
-        (MemoryStage::Progress, "i found ", "found ")
-    } else if lower.starts_with("i bought ") {
-        (MemoryStage::Outcome, "i bought ", "bought ")
-    } else if lower.starts_with("i purchased ") {
-        (MemoryStage::Outcome, "i purchased ", "purchased ")
-    } else {
-        return None;
-    };
-    let subject = text[prefix.len()..]
-        .split(['.', '!', '?', '\n'])
-        .next()?
-        .trim();
-    if subject.is_empty()
-        || lower.contains(" if ")
-        || lower.contains(" might ")
-        || lower.starts_with("i found nothing")
-        || (stage != MemoryStage::Progress && text.contains('?'))
-    {
-        return None;
-    }
-
-    fn item(phrase: &str) -> String {
-        phrase
-            .split_whitespace()
-            .skip_while(|word| {
-                matches!(
-                    word.to_ascii_lowercase().as_str(),
-                    "a" | "an" | "the" | "some"
-                )
-            })
-            .take_while(|word| {
-                !matches!(
-                    word.to_ascii_lowercase().as_str(),
-                    "for"
-                        | "this"
-                        | "next"
-                        | "today"
-                        | "tomorrow"
-                        | "soon"
-                        | "yesterday"
-                        | "last"
-                        | "online"
-                )
-            })
-            .take(6)
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-    let previous = (chunk.message_seq.saturating_sub(PURCHASE_CONTEXT_MESSAGES)..chunk.message_seq)
-        .rev()
-        .filter_map(|index| messages.get(index).map(|message| (index, message)))
-        .filter(|(_, (role, _))| role == "user")
-        .find_map(|(index, (_, previous))| {
-            let lower = previous.to_ascii_lowercase();
-            let prefix = ["i want to buy ", "i plan to buy "]
-                .into_iter()
-                .find(|prefix| lower.starts_with(prefix))?;
-            let label = item(
-                previous[prefix.len()..]
-                    .split(['.', '!', '?', '\n'])
-                    .next()?,
-            );
-            (!label.is_empty()
-                && !contains_secret_marker(previous)
-                && previous.chars().count() <= MAX_EVIDENCE_SPAN_CHARS)
-                .then(|| (index, label, previous.trim()))
-        });
-
-    let own_label = item(subject);
-    let explicit_reference = matches!(
-        normalize_node_key(subject).as_str(),
-        "it" | "this-one" | "that-one" | "one"
-    );
-    let prior_matches = previous.as_ref().is_some_and(|(_, label, _)| {
-        let subject = normalize_node_key(subject);
-        let label = normalize_node_key(label);
-        explicit_reference || format!("-{subject}-").contains(&format!("-{label}-"))
-    });
-    let label = if stage != MemoryStage::Intent && prior_matches {
-        &previous.as_ref()?.1
-    } else {
-        if stage == MemoryStage::Progress || explicit_reference {
-            return None;
-        }
-        &own_label
-    };
-    let topic = format!("{label} purchase");
-    let key = format!("buy-{}", normalize_node_key(label));
-    if key == "buy-" || key.len() > 128 {
-        return None;
-    }
-    let mut evidence = vec![LtmEvidence {
-        source_ref: chunk.source_ref.clone(),
-        quote: text.to_owned(),
-    }];
-    if stage != MemoryStage::Intent && prior_matches {
-        let (index, _, quote) = previous.as_ref()?;
-        evidence.push(LtmEvidence {
-            source_ref: format!("{}:message:{index}", chunk.chat_id),
-            quote: (*quote).to_owned(),
-        });
-    }
-    let mut hidden_layers = Vec::new();
-    let content = match (stage, prior_matches, explicit_reference) {
-        (MemoryStage::Outcome, true, _) => {
-            if !explicit_reference && normalize_node_key(&own_label) != normalize_node_key(label) {
-                hidden_layers.push(HiddenLayer {
-                    section_id: "purchased-item".into(),
-                    parent_section_id: None,
-                    hidden_level: 1,
-                    semantic_type: "goal_result".into(),
-                    content: format!("The user {verb}{subject}."),
-                    legacy_path: false,
-                });
-            }
-            format!("The user completed the {label} purchase.")
-        }
-        (MemoryStage::Progress, true, true) => {
-            format!("The user found a candidate for the {label} purchase and asked for a review.")
-        }
-        _ => format!("The user {verb}{subject}."),
-    };
-    Some(ExtractedFact {
-        key,
-        category: "goal_result".into(),
-        hidden_layers,
-        entity: None,
-        topic: Some(topic),
-        content,
-        source_ref: chunk.source_ref.clone(),
-        active_evidence_id: String::new(),
-        supporting_evidence_ids: Vec::new(),
-        evidence,
-        stage,
-        expected_previous_content: None,
-        verified_retract: false,
-    })
 }
 
 // A closed vocabulary for verified, user-reported settings. A generic model
@@ -1895,25 +1739,30 @@ async fn extract(
         );
         return Ok(Extraction::Facts(Vec::new()));
     }
-    if let Some(fact) = explicit_purchase_milestone(messages, chunk) {
-        trace.record(
-            "ltm_explicit_milestone",
-            || json!({"source_ref": source_ref, "stage": fact.stage}),
-        );
-        return Ok(Extraction::Facts(vec![fact]));
-    }
     let mut feedback = None;
     let related_query = source_search_query(source);
     let database = settings.with_file_name("ltm_store.sqlite");
     let active = chunk.clone();
-    let neighborhood = tokio::task::spawn_blocking(move || {
-        LtmStore::open(&database)?.clock_neighborhood(&related_query, &active)
+    let (mut neighborhood, candidates) = tokio::task::spawn_blocking(move || {
+        let store = LtmStore::open(&database)?;
+        let neighborhood = store.clock_neighborhood(&related_query, &active)?;
+        let candidates = store.semantic_candidates(&active, &neighborhood.excerpts)?;
+        Ok::<_, anyhow::Error>((neighborhood, candidates))
     })
     .await??;
+    let semantic = semantic::select(client, inference, trace, chunk, &candidates).await;
+    let matched = semantic.is_some();
+    if let Some(pair) = semantic {
+        neighborhood.excerpts.insert(0, pair);
+        neighborhood
+            .excerpts
+            .truncate(RELATED_SOURCE_LIMIT as usize);
+    }
     trace.record("ltm_clock_neighborhood", || {
         json!({
             "source_ref": source_ref,
             "archive_matches": neighborhood.archive_candidates,
+            "semantic_candidates": candidates.len(), "semantic_selected":matched,
             "linked_matches": neighborhood.linked_candidates,
             "selected_sources": neighborhood.excerpts.len()
         })
@@ -2631,7 +2480,7 @@ fn resolve_evidence<'a>(
     Ok(evidence)
 }
 
-fn contains_secret_marker(value: &str) -> bool {
+pub(crate) fn contains_secret_marker(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     [
         "password=",
@@ -3128,6 +2977,19 @@ impl LtmStore {
             }
             tx.commit()?;
         }
+        if schema_version < SYNTHESIS_SCHEMA_VERSION {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS ltm_synthesis(
+                fact_id INTEGER PRIMARY KEY, due_ms INTEGER NOT NULL);
+                CREATE INDEX IF NOT EXISTS idx_synthesis_due ON ltm_synthesis(due_ms);
+                CREATE TRIGGER IF NOT EXISTS remove_synthesis AFTER DELETE ON ltm_facts BEGIN
+                    DELETE FROM ltm_synthesis WHERE fact_id=old.fact_id;
+                END;",
+            )?;
+            tx.pragma_update(None, "user_version", SYNTHESIS_SCHEMA_VERSION)?;
+            tx.commit()?;
+        }
         Ok(Self { connection })
     }
 
@@ -3423,7 +3285,7 @@ impl LtmStore {
             "SELECT DISTINCT f.clock_key
              FROM ltm_sources s JOIN ltm_fact_sources links USING(source_id)
              JOIN ltm_facts f USING(fact_id)
-             WHERE s.source_ref=?1 AND f.clock_stage IN ('intent','progress','outcome')",
+             WHERE s.source_ref=?1 AND f.clock_depth=0 AND f.clock_stage IN ('intent','progress','outcome')",
         )?;
         for evidence in &fact.evidence {
             if evidence.source_ref == fact.source_ref {
@@ -3954,7 +3816,7 @@ impl LtmStore {
             max_hierarchy_depth: MAX_HIERARCHY_DEPTH,
             updated_at_ms,
             topics: self.clock_topics()?,
-            connections: self.clock_connections()?,
+            connections: self.clock_layers()?,
         })
     }
 
@@ -4539,14 +4401,32 @@ mod context_tests {
                 source.timestamp_ms = Some(timestamp + source.message_seq as i64);
             }
             store.store_sources("tv", texts.len(), sources.clone())?;
-            let chunks = render_source_chunks(&sources);
+            // Simulate ordinary model output, with no purchase-specific extractor.
             let mut facts = Vec::new();
-            for chunk in &chunks {
-                if let Some(fact) =
-                    explicit_purchase_milestone(MessageContext::full(messages.messages()), chunk)
-                {
-                    facts.push(fact);
+            for (i, (stage, claim)) in [
+                ("intent", "The user wants to buy a TV."),
+                ("progress", "The user found a Sony TV for review."),
+                ("outcome", "The user completed the TV purchase."),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let source = format!("tv:message:{i}");
+                let mut spans = Vec::new();
+                label_passage(&mut spans, &source, texts[i], true);
+                if i > 0 {
+                    label_passage(&mut spans, "tv:message:0", texts[0], false);
                 }
+                let layers = if i == 2 {
+                    json!([{"section_id":"item","parent_section_id":null,
+                    "hidden_level":1,"semantic_type":"goal_result","content":"The user bought the Sony TV."}])
+                } else {
+                    json!([])
+                };
+                let output = json!([{"key":"buy-tv","category":"goal_result","entity":null,
+                    "topic":"TV purchase","content":claim,"stage":stage,"hidden_layers":layers,
+                    "active_evidence_id":"S1","supporting_evidence_ids":if i>0 {vec!["S2"]}else{vec![]}}]);
+                facts.extend(parse_facts(&output.to_string(), &spans, &source)?);
             }
             assert_eq!(facts.len(), 3);
             // The linker also joins a model-generated update whose key changed.

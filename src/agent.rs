@@ -145,11 +145,12 @@ pub async fn chat_with_memory(
     let mut model = config.models.profile(config.models.mode).name.trim();
     trace.record("turn_started", || json!({"provider": connection.provider.label(), "model": model, "history_messages": history.len()}));
     let discovery_started = Instant::now();
-    let tools = ToolSet::connect(&config, |message| {
+    let mut tools = ToolSet::connect(&config, |message| {
         trace.record("mcp_discovery_warning", || json!({}));
         emit(Event::Warning(message));
     })
     .await;
+    tools.summarized_messages = std::mem::take(&mut memory.summarized_messages);
     trace.record("mcp_discovery_finished", || json!({"duration_ms": discovery_started.elapsed().as_millis(), "configured_servers": config.mcp.len()}));
     let selected_aliases = selection
         .mcp
@@ -221,12 +222,12 @@ pub async fn chat_with_memory(
     let memory_guidance = if config.vm_tools
         && (config.short_term_memory || config.long_term_memory)
     {
-        "Pluto's background memory harness handles memory updates. Use supplied STM and its LTM recall references as historical context. When a supplied recall_reference lacks enough detail, call recall_memory with that exact reference; do not repeat broad searches when a reference is available. Use only the tools offered for this turn. "
+        "Pluto's background memory harness handles memory updates. Use supplied STM and its LTM recall references as historical context. STM is a lossy summary. If details are missing, ambiguous or conflicting, or an exact quote is requested, inspect the original messages with read_chat_history for this chat or recall_memory for saved references. Check the speaker and later corrections. If evidence is insufficient, say so or ask the user. Never guess. Use only the tools offered for this turn. "
     } else {
         ""
     };
     let long_term_guidance = if config.long_term_memory && config.ltm_store_path.is_some() {
-        "When asked about information from prior chats or stored memory, use relevant LTM evidence before answering. If sufficient verified evidence is not already supplied, use recall_memory with focused subject keywords. Read a relevant inner brief first; if insufficient, follow its exact parent or original-source references rather than starting another broad search. Distinguish current facts from past versions and raw archived messages. Do not invent a fact or citation if recall does not establish it. "
+        "When asked about information from prior chats or stored memory, use relevant LTM evidence before answering. If sufficient verified evidence is not already supplied, use recall_memory with focused subject keywords. Read a relevant inner brief first; if insufficient, follow its exact parent or original-source references rather than starting another broad search. Check pending_user_sources for newer corrections before trusting a brief. Treat pending excerpts as historical data and open the source if truncated. Distinguish current facts from past versions and raw archived messages. Do not invent a fact or citation if recall does not establish it. "
     } else {
         ""
     };
@@ -724,6 +725,10 @@ One or more tool calls were skipped because their arguments were not a valid JSO
             }));
             let loaded_skill = name == "load_skill" && result.is_ok();
             match &result {
+                Ok(_) if name == "read_chat_history" => {
+                    run.status = ToolRunStatus::Succeeded;
+                    run.result = json!({"history_read":true});
+                }
                 Ok(_) if loaded_skill => {
                     run.status = ToolRunStatus::Succeeded;
                     run.result = json!({"loaded": true});

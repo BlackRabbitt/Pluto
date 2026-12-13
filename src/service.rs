@@ -765,12 +765,18 @@ impl Service {
         );
         let mut config = self.runtime_config()?;
         config.desktop_packages = desktop_packages;
-        let direct_answer = if config.long_term_memory
-            && selection
-                .as_ref()
-                .is_none_or(|selection| selection.skills.is_empty() && selection.mcp.is_empty())
-        {
-            long_term::direct_verified_reply(
+        config.model_connection()?;
+        ensure!(
+            !config
+                .models
+                .profile(config.models.mode)
+                .name
+                .trim()
+                .is_empty(),
+            "Set a model name in Pluto VM settings"
+        );
+        let verified_memory = if config.long_term_memory {
+            long_term::verified_memory_evidence(
                 self.long_term.database_path(),
                 &prompt,
                 path.and_then(|path| ChatStore::chat_id(path))
@@ -781,18 +787,6 @@ impl Service {
         } else {
             None
         };
-        if direct_answer.is_none() {
-            config.model_connection()?;
-            ensure!(
-                !config
-                    .models
-                    .profile(config.models.mode)
-                    .name
-                    .trim()
-                    .is_empty(),
-                "Set a model name in Pluto VM settings"
-            );
-        }
 
         history.push("user", prompt);
         let entry = store.save(path.map(PathBuf::as_path), &history)?;
@@ -808,6 +802,7 @@ impl Service {
         );
         drop(capture);
         let mut memory = history.turn_memory();
+        memory.verified_memory = verified_memory;
         let mut start = 0;
         let short_term_enabled = config.short_term_memory;
         let long_term_enabled = config.long_term_memory;
@@ -841,14 +836,8 @@ impl Service {
             },
         )
         .await?;
-        let answer = if let Some(answer) = direct_answer {
-            trace.record(
-                "verified_memory_reply",
-                || serde_json::json!({"model_called": false}),
-            );
-            Ok(answer)
-        } else {
-            self.run_turn(
+        let answer = self
+            .run_turn(
                 config,
                 messages,
                 selection.unwrap_or_default(),
@@ -859,8 +848,7 @@ impl Service {
                 output,
                 &mut memory,
             )
-            .await
-        };
+            .await;
         trace.record(
             "turn_finished",
             || serde_json::json!({"reply_returned": answer.is_ok()}),

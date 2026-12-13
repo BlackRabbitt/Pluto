@@ -1,10 +1,13 @@
 use super::*;
+use axum::{Json, Router, extract::State, routing::post};
+use serde_json::Value;
 use serde_json::json;
-use tokio::io::duplex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::{io::duplex, net::TcpListener};
 
 #[tokio::test]
 #[ignore = "requires a healthy local llama.cpp server and model to seed genuine verified rows"]
-async fn verified_direct_answers_use_the_chat_service_without_a_chat_model() -> Result<()> {
+async fn verified_memory_uses_the_main_model_in_chat() -> Result<()> {
     let dir = std::env::temp_dir().join(format!(
         "pluto-direct-{}-{}",
         std::process::id(),
@@ -18,8 +21,18 @@ async fn verified_direct_answers_use_the_chat_service_without_a_chat_model() -> 
 
 async fn run(dir: &Path) -> Result<()> {
     let settings = dir.join("tools.toml");
-    // There is no configured chat model. A supported response must bypass it.
-    fs::write(&settings, "long_term_memory = true\n")?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/v1", listener.local_addr()?);
+    let router = Router::new()
+        .route("/v1/chat/completions", post(main_model))
+        .with_state(hits.clone());
+    let mock = tokio::spawn(async move { axum::serve(listener, router).await });
+    let _stop_when_done = AbortOnDrop(mock.abort_handle());
+    let config = format!(
+        "long_term_memory = true\n[models]\nmode = \"open_ai_compatible\"\n[models.openai]\nname = \"v1-chat-fixture\"\nurl = \"{url}\"\ncontext_limit = 4096\n"
+    );
+    fs::write(&settings, &config)?;
     let service = Arc::new(Service::open(dir)?);
     let mut deadline = ChatHistory::default();
     let mut retention = ChatHistory::default();
@@ -118,17 +131,46 @@ async fn run(dir: &Path) -> Result<()> {
         ),
     ];
     for (q, expected, source) in cases {
+        let count = hits.load(Ordering::SeqCst);
         let reply = ask(&service, q, None).await??;
+        assert_eq!(hits.load(Ordering::SeqCst) - count, 1, "{q}");
+        assert!(
+            reply.starts_with("MODEL: "),
+            "did not use model output: {reply}"
+        );
         assert!(reply.contains(expected), "{q}: {reply}");
         if let Some(quote) = source {
-            assert!(reply.contains(&format!("> {quote}")), "{reply}");
             assert!(reply.contains("Reference: "), "{reply}");
+            if quote != expected {
+                assert!(
+                    !reply.contains(quote),
+                    "sent a raw archive quote to the model: {reply}"
+                );
+            }
         } else {
             assert!(!reply.contains("Reference: "), "{reply}");
             assert!(!reply.contains("30 days"), "{reply}");
         }
-        println!("DIRECT_PASS {}", json!({ "question": q, "reply":reply }));
+        println!(
+            "MAIN_MODEL_PASS {}",
+            json!({ "question": q, "reply":reply })
+        );
     }
+
+    let count = hits.load(Ordering::SeqCst);
+    let paraphrase = ask(
+        &service,
+        "How long do we keep Project Birch's nightly snapshots around?",
+        None,
+    )
+    .await??;
+    assert!(paraphrase.contains("21 days"), "{paraphrase}");
+    assert_eq!(
+        hits.load(Ordering::SeqCst) - count,
+        2,
+        "initial chat plus recall result"
+    );
+    println!("MAIN_MODEL_PASS paraphrase uses the ordinary recall tool");
 
     // Save a newer correction to the same chat without letting LTM index it yet.
     let store = ChatStore::beside(&settings);
@@ -148,21 +190,105 @@ async fn run(dir: &Path) -> Result<()> {
     .await??;
     assert!(pending.contains("hasn't finished indexing"), "{pending}");
     assert!(!pending.contains("08:00"), "{pending}");
-    println!("DIRECT_PASS pending newer correction");
+    println!("MAIN_MODEL_PASS pending newer correction");
 
-    assert!(
-        ask(&service, "Write a three-line poem", None)
-            .await?
-            .is_err()
+    assert_eq!(
+        ask(&service, "Write a three-line poem", None).await??,
+        "MODEL: Ordinary answer"
     );
-    fs::write(&settings, "long_term_memory = false\n")?;
-    assert!(
-        ask(&service, "What is the daily page deadline?", None)
-            .await?
-            .is_err()
+    fs::write(
+        &settings,
+        config.replace("long_term_memory = true", "long_term_memory = false"),
+    )?;
+    assert_eq!(
+        ask(&service, "What is the daily page deadline?", None).await??,
+        "MODEL: Memory is disabled",
     );
-    println!("DIRECT_PASS unrelated requests and disabled LTM bypass the direct route");
+    println!("MAIN_MODEL_PASS ordinary and LTM-disabled turns still use the model");
     Ok(())
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn main_model(State(hits): State<Arc<AtomicUsize>>, Json(body): Json<Value>) -> Json<Value> {
+    hits.fetch_add(1, Ordering::SeqCst);
+    let messages = body["messages"].as_array().expect("chat messages");
+    let system = messages[0]["content"].as_str().expect("system prompt");
+    let question = messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .expect("user question");
+    let has_recall = body["tools"].as_array().is_some_and(|tools| {
+        tools
+            .iter()
+            .any(|t| t["function"]["name"] == "recall_memory")
+    });
+    let tool = messages.iter().rev().find(|m| m["role"] == "tool");
+    let starts = "Verified LTM lookup for this question";
+    let block = system.split_once(starts).and_then(|(_, tail)| {
+        tail.lines()
+            .nth(1)
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
+    });
+    let choice = if let Some(v) = block {
+        assert!(has_recall, "LTM evidence without tool");
+        let text = match v["status"].as_str().unwrap() {
+            "found" => {
+                let prior = if v["previous"] == true {
+                    "Previous verified value: "
+                } else {
+                    ""
+                };
+                assert!(v.get("quote").is_none(), "raw quote should remain local");
+                format!(
+                    "MODEL: {prior}{} Reference: {}",
+                    v["verified_fact"].as_str().unwrap(),
+                    v["source_reference"].as_str().unwrap()
+                )
+            }
+            "pending" => "MODEL: A newer statement hasn't finished indexing.".into(),
+            "missing" => if v["previous"] == true {
+                "MODEL: I don't have a verified previous value."
+            } else {
+                "MODEL: I don't have a verified value."
+            }
+            .into(),
+            x => panic!("unexpected status {x}"),
+        };
+        json!({"role":"assistant","content":text})
+    } else if question.starts_with("How long do we keep") {
+        assert!(has_recall);
+        if let Some(tool) = tool {
+            let text = tool["content"].as_str().expect("recall contents");
+            assert!(
+                text.contains("Project Birch nightly snapshot retention is 21 days."),
+                "{text}"
+            );
+            json!({"role":"assistant","content":"MODEL: Project Birch keeps nightly snapshots for 21 days."})
+        } else {
+            json!({"role":"assistant","content":null,"tool_calls":[{"id":"recall1","type":"function",
+                "function":{"name":"recall_memory","arguments":"{\"query\":\"Project Birch nightly snapshot retention\"}"}}]})
+        }
+    } else if question == "What is the daily page deadline?" {
+        assert!(!has_recall, "LTM disabled should not supply tools");
+        json!({"role":"assistant","content":"MODEL: Memory is disabled"})
+    } else {
+        assert!(
+            !system.contains(starts),
+            "ordinary prompt shouldn't have verified evidence"
+        );
+        json!({"role":"assistant","content":"MODEL: Ordinary answer"})
+    };
+    Json(
+        json!({"choices":[{"index":0,"message":choice}],"usage":{"prompt_tokens":42,"completion_tokens":8}}),
+    )
 }
 
 async fn append(

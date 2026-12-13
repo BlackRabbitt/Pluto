@@ -8,10 +8,26 @@ use anyhow::Result;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
-const MISSING: &str = "I don't have a verified value for that setting.";
-const NO_PREVIOUS: &str = "I don't have a verified previous value for that setting.";
-const PENDING: &str = "A newer statement about that setting hasn't finished indexing yet. I can't verify the answer from memory.";
-const UNAVAILABLE: &str = "I couldn't verify that setting from long-term memory.";
+/// A read-only input for the ordinary model turn, never a reply by itself.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum VerifiedMemoryEvidence {
+    Found {
+        previous: bool,
+        verified_fact: String,
+        source_reference: String,
+        observed_at_utc: Option<String>,
+    },
+    Missing {
+        previous: bool,
+    },
+    Pending {
+        previous: bool,
+    },
+    Unavailable {
+        previous: bool,
+    },
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Lookup {
@@ -92,14 +108,11 @@ fn answer(
     lookup: &Lookup,
     chat: Option<&str>,
     messages: &[(usize, String)],
-) -> Result<String> {
+) -> Result<VerifiedMemoryEvidence> {
     if !db.try_exists()? {
-        return Ok(if lookup.previous {
-            NO_PREVIOUS
-        } else {
-            MISSING
-        }
-        .into());
+        return Ok(VerifiedMemoryEvidence::Missing {
+            previous: lookup.previous,
+        });
     }
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(std::time::Duration::from_millis(200))?;
@@ -117,7 +130,9 @@ fn answer(
         if messages.iter().any(|(seq, text)| {
             *seq >= indexed && source_assertion(text).is_some_and(|(key, _)| key == lookup.key)
         }) {
-            return Ok(PENDING.into());
+            return Ok(VerifiedMemoryEvidence::Pending {
+                previous: lookup.previous,
+            });
         }
     }
 
@@ -161,35 +176,26 @@ fn answer(
             key == lookup.key && expected.is_some_and(|value| value == content)
         })
     {
-        let date = timestamp
-            .and_then(timestamp_iso_utc)
-            .map(|date| format!(" ({date})"))
-            .unwrap_or_default();
-        let lead = if lookup.previous {
-            "Previous verified value: "
-        } else {
-            ""
-        };
-        return Ok(format!(
-            "{lead}{content}\n\nSource: your message{date}. Reference: `{source_ref}`\n\n> {quote}"
-        ));
+        return Ok(VerifiedMemoryEvidence::Found {
+            previous: lookup.previous,
+            verified_fact: content,
+            source_reference: source_ref,
+            observed_at_utc: timestamp.and_then(timestamp_iso_utc),
+        });
     }
-    Ok(if lookup.previous {
-        NO_PREVIOUS
-    } else {
-        MISSING
-    }
-    .into())
+    Ok(VerifiedMemoryEvidence::Missing {
+        previous: lookup.previous,
+    })
 }
 
-/// None means this question is outside the precise deterministic route.
-/// A recognized lookup must not fall through to a model guess.
-pub async fn direct_verified_reply(
+/// Try an exact lookup first. Unrecognized queries continue with normal memory
+/// recall, and recognized lookups still use the same main model as other turns.
+pub async fn verified_memory_evidence(
     db: PathBuf,
     prompt: &str,
     chat: Option<String>,
     history: &[(String, String)],
-) -> Option<String> {
+) -> Option<VerifiedMemoryEvidence> {
     let query = lookup(prompt)?;
     let history = if chat.is_some() {
         history
@@ -201,13 +207,14 @@ pub async fn direct_verified_reply(
     } else {
         Vec::new()
     };
+    let previous = query.previous;
     let result =
         tokio::task::spawn_blocking(move || answer(&db, &query, chat.as_deref(), &history)).await;
     Some(
         result
             .ok()
             .and_then(Result::ok)
-            .unwrap_or_else(|| UNAVAILABLE.into()),
+            .unwrap_or(VerifiedMemoryEvidence::Unavailable { previous }),
     )
 }
 

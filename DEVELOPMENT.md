@@ -111,26 +111,27 @@ Assistant messages remain searchable as attributed source records. Durable
 recall excludes claims whose primary source or supporting evidence came from
 the assistant. The upgrade does not delete the archive or rewrite prior rows.
 
-### Direct answers for verified settings
+### V1: one chat route for memory answers
 
-With LTM enabled, a normal chat turn can answer unambiguous questions such as
-`What's the current daily page deadline?` or
-`What was Project Fern nightly snapshot retention before?` without a chat
-model. This is a closed route for the verified deadline and named project
-retention slots. It reads the stored current value or the actual superseded
-predecessor, checks the exact user source, and includes the source reference.
-It does not treat an archived quote, a model-generated claim, or a withdrawn
-setting as a current fact. If it sees a newer exact statement in the same chat
-that has not yet been indexed, it reports that the lookup is pending.
+All interactive turns use the configured chat model, including exact questions
+about verified settings. With LTM enabled, high-precision deadline and project
+retention lookups supply a small JSON record with the value, current/previous
+status, and source reference. The original source message remains available via
+the recall tool rather than being automatically sent with the verified value.
+Missing, pending, and unavailable lookups carry a status without a guessed
+value. Other memory questions use the same chat route and the general
+`recall_memory` tool. Disabling LTM disables both forms of lookup.
 
 Run the service check with the same local memory-model server used for the
 restart checks above:
 
 ```sh
-cargo test --locked --bin pluto verified_direct_answers_use_the_chat_service_without_a_chat_model -- --ignored --nocapture
+cargo test --locked --bin pluto verified_memory_uses_the_main_model_in_chat -- --ignored --nocapture
 ```
 
-The check uses the production chat request and response path with an in-process
-transport, seeds real verified writes, and leaves the chat model unconfigured
-to prove no model is required to answer. Ordinary questions and explicit tool
-or skill selections stay on the normal chat path.
+The check seeds genuine verified rows and uses a loopback chat model fixture to
+inspect the model request and distinguish model-authored replies from a service
+shortcut. It also checks paraphrased questions, pending updates, and disabled
+memory. The fixture verifies routing and payloads, not the quality of arbitrary
+model responses. Test the chosen main model in a disposable Pluto VM before
+releasing it to other users.

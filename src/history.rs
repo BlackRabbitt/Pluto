@@ -37,6 +37,7 @@ pub struct TurnMemory {
     pub previous: Vec<ToolRun>,
     pub current: Vec<ToolRun>,
     pub short_term_context: Option<String>,
+    pub verified_memory: Option<crate::memory::long_term::VerifiedMemoryEvidence>,
     pub history_offset: usize,
 }
 
@@ -98,6 +99,7 @@ impl ChatHistory {
             previous,
             current: Vec::new(),
             short_term_context: None,
+            verified_memory: None,
             history_offset: 0,
         }
     }

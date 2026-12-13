@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 mod consolidation;
 mod recovery;
 mod verified_reply;
-pub use verified_reply::direct_verified_reply;
+pub use verified_reply::{VerifiedMemoryEvidence, verified_memory_evidence};
 
 pub use consolidation::ClockConnection;
 pub use recovery::{FailurePage, ReplayRequest};

@@ -165,7 +165,7 @@ $('compose-preview').addEventListener('click', () => setPreview(true));
 
 const sidebarHandle = $('sidebar-resizer');
 const sidebarKey = 'pluto.sidebar-width';
-let sidebarWidth = 230;
+let sidebarWidth = 254;
 try { sidebarWidth = Number(localStorage.getItem(sidebarKey)) || sidebarWidth; } catch { /* optional preference */ }
 function maxSidebar() { return Math.min(420, Math.max(180, innerWidth - 360), Math.floor(innerWidth * .4)); }
 function sizeSidebar(width, remember = false) {
@@ -252,7 +252,10 @@ function renderTranscript() {
   transcript.replaceChildren(...rows);
   if (!rows.length) {
     const empty = element('div', undefined, 'chat-empty');
-    empty.append(element('h2', 'Start a conversation'), element('p', 'Ask Pluto a question or pick up a saved chat.', 'muted'));
+    const logo = element('img');
+    logo.src = '/pluto-icon.png';
+    logo.alt = '';
+    empty.append(logo, element('h2', 'Start a conversation'), element('p', 'Ask a question, attach a skill, or choose a tool below.', 'muted'));
     transcript.append(empty);
   }
   transcript.scrollTop = follow ? transcript.scrollHeight : before;
@@ -416,10 +419,17 @@ async function refreshJobs() {
   const jobs = await request({ type: 'background_jobs' }, 'background_jobs');
   $('goals').replaceChildren(...jobs.goal_ids.map(id => row(id, button('Open', task(() => openGoal(id))))));
   if (!jobs.goal_ids.length) $('goals').append(element('p', 'No saved goals yet.', 'muted'));
-  $('runs').replaceChildren(...jobs.runs.map(run => row(
-    run.goal_id + ' · ' + run.state + ' · ' + formatDate(run.created_at),
-    button('View run', task(() => openRun(run.run_id))),
-  )));
+  $('goal-count').textContent = jobs.goal_ids.length;
+  $('run-count').textContent = jobs.runs.length;
+  $('runs').replaceChildren(...jobs.runs.map(run => {
+    const item = row(run.goal_id, button('View run', task(() => openRun(run.run_id))));
+    const badge = element('span', run.state, 'run-state');
+    badge.dataset.state = run.state;
+    const meta = element('small', undefined, 'run-meta');
+    meta.append(badge, document.createTextNode(formatDate(run.created_at)));
+    item.firstElementChild.append(meta);
+    return item;
+  }));
   if (!jobs.runs.length) $('runs').append(element('p', 'No runs yet.', 'muted'));
 }
 function showScheduleFields() {
@@ -461,6 +471,7 @@ async function openGoal(id) {
   ]);
   if (sequence !== state.goalSequence) return;
   state.goal = id;
+  $('goal-heading').textContent = 'Edit goal';
   $('goal-id').value = id;
   $('goal-prompt').value = goal.prompt;
   $('run-goal').disabled = false;

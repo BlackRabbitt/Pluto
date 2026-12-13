@@ -110,6 +110,25 @@ async function run() {
     const narrow = await mobile.newPage();
     const errors = [];
     for (const page of [wide, narrow]) page.on('pageerror', error => errors.push(error.message));
+    // macOS lacks the Linux guest's /proc counters. Exercise the chart UI
+    // using a deterministic time series only when explicitly requested.
+    if (process.env.PLUTO_TEST_METRICS === 'fixture') {
+      for (const page of [wide, narrow]) {
+        let sample = 0;
+        await page.route('**/api/status', route => route.fulfill({ json: {
+          cpu_percent: [12, 31, 23, 39, 19][sample++ % 5],
+          ram_used: 1200000000, ram_total: 2147483648,
+          storage_used: 1400000000, storage_total: 4294967296,
+        }}));
+      }
+    }
+    const capture = async (page, name) => {
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, name);
+      if (process.env.PLUTO_WEB_SCREENSHOT_DIR) {
+        await fs.mkdir(process.env.PLUTO_WEB_SCREENSHOT_DIR, { recursive: true });
+        await page.screenshot({path: path.join(process.env.PLUTO_WEB_SCREENSHOT_DIR, name+'.png'), scale:'css', animations:'disabled'});
+      }
+    };
     await Promise.all([wide.goto(base), narrow.goto(base)]);
     await wide.getByRole('heading', { name: 'New chat' }).waitFor();
     await ready(() => wide.locator('.brand img').evaluate(image => image.naturalWidth === 1254), 'original Pluto icon');
@@ -169,6 +188,7 @@ async function run() {
     assert.match(await narrow.locator('#ram-value').textContent(), /GiB/);
     await ready(async () => /L/.test(await narrow.locator('#cpu-chart path').getAttribute('d') || ''), 'CPU history line');
     assert.match(await narrow.locator('#ram-chart path').getAttribute('d'), /L/);
+    await capture(narrow, 'Status');
     await narrow.getByRole('button', { name: 'Close' }).click();
 
     await ready(async () => /%/.test(await narrow.locator('#top-storage').textContent()), 'storage status in top bar');
@@ -248,6 +268,7 @@ async function run() {
     await narrow.getByRole('button', { name: 'Save schedule' }).click();
     await narrow.getByText('Schedule saved.').waitFor();
     assert.deepEqual(schedule, { hour: 9, minute: 30, weekdays: ['Mon'], timezone: 'Europe/Berlin' });
+    await capture(narrow, 'Schedule');
     await narrow.getByLabel('Frequency').selectOption('once');
     await narrow.locator('#once-at').fill('2037-01-03T19:00');
     await narrow.getByRole('button', { name: 'Save schedule' }).click();
@@ -259,6 +280,9 @@ async function run() {
       await narrow.getByRole('button', { name: 'Refresh run' }).click();
       return (await narrow.locator('#run-detail').textContent()).includes('Browser job completed');
     }, 'saved job outcome');
+    await wide.getByRole('button', { name: 'Jobs', exact:true }).click();
+    await wide.locator('#runs .run-state').first().waitFor();
+    await capture(wide, 'Jobs');
     await narrow.getByRole('button', { name: 'Continue in Chat' }).click();
     await narrow.getByText('Browser job completed').waitFor();
     await narrow.getByRole('button', { name: 'Settings', exact: true }).click();
@@ -268,6 +292,7 @@ async function run() {
     await narrow.getByText('Configured: web-ui-renamed').waitFor();
     await wide.getByRole('button', { name: 'Settings', exact: true }).click();
     await wide.getByText('Configured: web-ui-renamed').waitFor();
+    await capture(wide, 'Settings');
     await require('./web_settings.cjs')(narrow);
     if (process.env.PLUTO_WEB_SCREENSHOT_DIR) {
       await narrow.locator('#view-settings').evaluate(el => { el.scrollTop = 0; });
@@ -277,6 +302,7 @@ async function run() {
     await narrow.getByRole('heading', { name: 'Memory Explorer' }).waitFor();
     await narrow.getByRole('link', { name: 'Memory logs' }).click();
     await narrow.getByRole('link', { name: 'Back to Pluto' }).waitFor();
+    assert.ok(await narrow.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Memory logs fit the phone viewport");
     assert.deepEqual(errors, []);
     if (process.env.PLUTO_WEB_SCREENSHOT) {
       await wide.getByRole('button', { name: 'VM Status' }).click();

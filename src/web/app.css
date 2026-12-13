@@ -1,20 +1,20 @@
 :root {
-  color-scheme: dark;
-  --bg: #141719;
-  --panel: #23292c;
-  --card: #1b2023;
-  --text: #eff2f1;
-  --muted: #aab4b7;
-  --border: #343e42;
-  --mint: #bed9b3;
-  --green: #83d798;
-  --amber: #f0bf74;
-  --ram-color: #b6addf;
-  --storage-color: #91b9d1;
-  --sidebar-width: 230px;
+  color-scheme: light;
+  --bg: #f5f7f3;
+  --panel: #e7f1ea;
+  --card: #fff;
+  --text: #193831;
+  --muted: #526e65;
+  --border: #d6e2db;
+  --mint: #146b55;
+  --green: #288361;
+  --amber: #925616;
+  --ram-color: #466fad;
+  --storage-color: #b26d12;
+  --sidebar-width: 254px;
   --top-height: 66px;
   --mobile-header: 99px;
-  font: 16px/1.5 system-ui, -apple-system, sans-serif;
+  font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   background: var(--bg);
   color: var(--text);
 }
@@ -27,13 +27,13 @@ a { color: var(--mint); text-underline-offset: .2em }
 button, .mobile-nav a, .desktop-nav a {
   display: inline-flex; align-items: center; justify-content: center;
   min-height: 44px; padding: .5rem .85rem;
-  background: var(--panel); border: 1px solid var(--border);
-  border-radius: .55rem; cursor: pointer; text-decoration: none
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: .65rem; cursor: pointer; text-decoration: none
 }
 button:disabled, input:disabled, textarea:disabled { opacity: .52; cursor: default }
 button:not(:disabled):hover, nav a:hover { border-color: var(--mint) }
 :focus-visible { outline: 2px solid var(--mint); outline-offset: 3px }
-.primary { background: var(--mint); border-color: var(--mint); color: var(--bg); font-weight: 650 }
+.primary { background: var(--text); border-color: var(--text); color: white; font-weight: 650 }
 h1, h2, p { margin: 0 }
 h1 { font-size: clamp(1.3rem, 3vw, 1.65rem); line-height: 1.15; overflow-wrap: anywhere }
 h2 { font-size: 1.07rem; line-height: 1.25 }
@@ -64,7 +64,7 @@ main { min-height: 0; min-width: 0; display: flex; flex-direction: column; overf
 .message .role { font-size: .76rem; font-weight: 750; color: var(--text) }
 .composer { display: flex; align-items: flex-end; gap: .6rem }
 .composer textarea { width: 100%; min-width: 0; resize: vertical; min-height: 56px; max-height: 25vh }
-#approval { background: #2a291b; border: 1px solid var(--amber); border-radius: .7rem; padding: .8rem; display: flex; align-items: start; justify-content: space-between; gap: .75rem }
+#approval { background: #fff6e3; border: 1px solid var(--amber); border-radius: .7rem; padding: .8rem; display: flex; align-items: start; justify-content: space-between; gap: .75rem }
 #approval h2 { color: var(--amber); margin-bottom: .3rem }
 #approval p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 28vh; overflow: auto }
 #approval .actions { flex-shrink: 0 }
@@ -74,7 +74,7 @@ main { min-height: 0; min-width: 0; display: flex; flex-direction: column; overf
 .panel { overflow: auto; flex: 1 }
 .panel > *, dialog > * { margin-bottom: .8rem }
 .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem }
-.card { background: var(--card); border: 1px solid var(--border); border-radius: .75rem; padding: .85rem; min-width: 0 }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 1.15rem; padding: clamp(1rem, 2vw, 1.45rem); min-width: 0 }
 .card h2 { margin-bottom: .7rem }
 .card > :not(:last-child) { margin-bottom: .65rem }
 .actions { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem }
@@ -91,8 +91,8 @@ fieldset { border: 1px solid var(--border); border-radius: .5rem; min-width: 0 }
 .row > span { flex: 1 }
 #run-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit }
 .mobile-nav, #drawer-button { display: none }
-dialog { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: .85rem; width: min(94vw, 480px); max-height: 90dvh; padding: 1rem }
-dialog::backdrop { background: #000a }
+dialog { background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 1.25rem; width: min(94vw, 480px); max-height: 90dvh; padding: 1rem }
+dialog::backdrop { background: #122e2666 }
 dialog output { color: var(--mint); float: right }
 .chart { display: block; width: 100%; min-height: 5rem; background: var(--bg); border: 1px solid var(--border); border-radius: .45rem }
 .chart path { stroke: var(--green); stroke-width: 2; stroke-linecap: round; fill: none; vector-effect: non-scaling-stroke }
@@ -132,8 +132,8 @@ dialog output { color: var(--mint); float: right }
 .markdown-content li + li { margin-top: .18rem; }
 .markdown-content blockquote { border-inline-start: 2px solid var(--border); padding-inline-start: .8rem; color: var(--muted); }
 .markdown-content :is(pre,code) { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .87em; }
-.markdown-content code { padding: .12em .25em; background: #101315; border-radius: .3rem; }
-.markdown-content pre { padding: .7rem .85rem; overflow: auto; background: #101315; border: 1px solid var(--border); border-radius: .5rem; }
+.markdown-content code { padding: .12em .25em; background: #edf2ee; border-radius: .3rem; }
+.markdown-content pre { padding: .7rem .85rem; overflow: auto; background: #edf2ee; border: 1px solid var(--border); border-radius: .5rem; }
 .markdown-content pre code { padding: 0; background: none; font-size: 1em; }
 .markdown-content hr { border: 0; border-top: 1px solid var(--border); }
 .markdown-table { overflow: auto; }
@@ -161,7 +161,7 @@ dialog output { color: var(--mint); float: right }
   #sidebar-resizer { display: none; }
   .workspace { display: block; height: calc(100dvh - var(--mobile-header) - 56px - env(safe-area-inset-bottom)) }
   main { height: 100% }
-  aside { display: none; position: absolute; z-index: 3; left: 0; top: var(--mobile-header); bottom: calc(56px + env(safe-area-inset-bottom)); width: min(82vw, 320px); box-shadow: 20px 0 40px #0008 }
+  aside { display: none; position: absolute; z-index: 3; left: 0; top: var(--mobile-header); bottom: calc(56px + env(safe-area-inset-bottom)); width: min(82vw, 320px); box-shadow: 20px 0 40px #122e2630 }
   aside.open { display: block }
   .desktop-nav { display: none }
   #drawer-button { display: inline-flex; padding-inline: .55rem }
@@ -178,7 +178,7 @@ dialog output { color: var(--mint); float: right }
 .settings-nav { display: flex; flex-wrap: wrap; gap: .45rem; align-items: center }
 .settings-nav button { white-space: nowrap }
 .settings-nav button[aria-current="true"] { border-color: var(--mint); color: var(--mint); background: var(--panel) }
-.settings-card { width: min(100%, 48rem) }
+.settings-card { width: 100% }
 .settings-card form { margin-block: .9rem }
 .settings-card details { padding-inline: 0 }
 .settings-card .row > div:first-child { flex: 1 1 15rem; min-width: 0 }
@@ -194,9 +194,9 @@ dialog output { color: var(--mint); float: right }
 .chat-context .chat-model { color: var(--text); overflow-wrap: anywhere; }
 .chat-context .chat-model:not(:empty) { border-inline-start: 1px solid var(--border); padding-inline-start: .8rem; }
 .chat-context progress { accent-color: var(--mint); width: clamp(42px, 7vw, 96px); height: .62rem; }
-.archive-action { grid-column: 3; gap: .45rem; color: var(--text); border-color: #687678; background: #2a3235; }
+.archive-action { grid-column: 3; gap: .45rem; color: var(--text); border-color: var(--border); background: var(--card); }
 .archive-action svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
-.message.assistant { width: 100%; max-width: none; padding: .62rem .9rem .85rem; border: 1px solid #3b474b; background: #242a2d; border-radius: .65rem; }
+.message.assistant { width: 100%; max-width: none; padding: .62rem .9rem .85rem; border: 1px solid var(--border); background: var(--card); border-radius: .65rem; }
 .message.assistant > .markdown-content { max-width: 76ch; }
 .message.user { margin-inline-end: 1.2rem; }
 .compose-tabs { flex-wrap: wrap; }
@@ -230,7 +230,7 @@ dialog output { color: var(--mint); float: right }
 .chat-picker-chip svg { flex: 0 0 14px; width: 14px; height: 14px; }
 .chat-context .context-detail { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .chat-context progress.near-limit { accent-color: var(--amber); }
-.turn-activity { width: min(100%, 48rem); margin: -.55rem 0 0; padding: .08rem .7rem .45rem; border: 1px solid var(--border); border-radius: .6rem; background: var(--card); }
+.turn-activity { width: 100%; margin: -.55rem 0 0; padding: .08rem .7rem .45rem; border: 1px solid var(--border); border-radius: .6rem; background: var(--card); }
 .turn-activity-summary { font-weight: 650; color: var(--text); font-size: .88rem; min-height: 38px; padding: .42rem 0; }
 .turn-activity:not([open]) .turn-activity-summary { padding-bottom: .15rem; min-height: 30px; }
 .turn-activity-count { margin-inline-start: .55rem; font-size: .75rem; color: var(--muted); font-weight: 400; }
@@ -248,4 +248,114 @@ dialog output { color: var(--mint); float: right }
 @media (max-width: 420px) {
   .turn-activity-heading { grid-template-columns: max-content minmax(0, 1fr); row-gap: .2rem; }
   .turn-activity-status { grid-column: 2; }
+}
+
+/* Shared workspace */
+h1, h2, .brand { letter-spacing: -.03em }
+button, .desktop-nav a { font-weight: 550 }
+button.primary:not(:disabled):hover { background: var(--mint); color: white }
+.label { font-size: .69rem; letter-spacing: .13em; color: var(--mint); font-weight: 700; text-transform: uppercase; margin-bottom: .18rem }
+nav[aria-label=Primary] svg, #send svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0 }
+.desktop-nav :is(button,a) { gap: .75rem; font-size: .96rem }
+.desktop-nav :is(button,a):hover, .recents div button:hover { background: var(--bg) }
+nav[aria-label=Primary] [aria-current=page], .recents div button[aria-current=true] { background: var(--panel); color: var(--mint); border-color: transparent }
+.recents, .recents div { min-width: 0 }
+.recents div button { line-height: 1.35; font-size: .88rem; font-weight: 450; padding-inline: .7rem }
+#new-chat { margin-bottom: .55rem }
+.brand { gap: .55rem }
+.top-metric { background: var(--card); border: none; border-left: 1px solid var(--border); border-radius: 0 }
+.status-button:hover .top-metric { background: var(--bg) }
+#notice { background: white; padding: .5rem .85rem; font-size: .88rem }
+#notice.error { background: #fff7e6 }
+.chat-empty img { width: 74px; height: 74px; object-fit: contain; margin-bottom: .65rem }
+.chat-empty h2 { font-size: clamp(1.45rem, 3vw, 2rem) }
+.chat-empty p { font-size: .95rem }
+.chat-head h1 { font-size: 1.22rem }
+.archive-action { font-size: .84rem; min-height: 38px }
+.message.user { background: #deeee4 }
+.message.assistant { border-radius: 1.1rem; padding: 1rem 1.15rem }
+.message.assistant .role, .turn-activity-summary { color: var(--mint) }
+.message-meta { margin-bottom: .4rem }
+.turn-activity { border-radius: .9rem; width: 100%; padding-inline: 1rem }
+.composer { border: 1px solid #c5d8cd; padding: .55rem; background: white; border-radius: 1.2rem; box-shadow: 0 5px 16px #163c2909 }
+.composer:focus-within { border-color: var(--mint); box-shadow: 0 0 0 3px #146b5512 }
+.compose-body { border: 0 }
+.compose-tabs { border: 0; padding: .1rem; gap: .25rem }
+.compose-tabs button { padding: .3rem .6rem }
+.composer textarea { padding: .6rem .45rem .25rem }
+.composer textarea:focus-visible { outline: none }
+#send { gap: .4rem; border-radius: .85rem }
+#send svg { width: 16px }
+#approval { border-color: #e5c597; border-radius: 1rem }
+dialog { padding: 1.3rem; box-shadow: 0 20px 70px #112c2430 }
+dialog::backdrop { backdrop-filter: blur(4px) }
+dialog .view-head, .panel .view-head { border: none }
+dialog p, .settings-card p, .card p.muted { font-size: .9rem; color: var(--muted) }
+#vm-status { width: min(94vw, 570px) }
+#vm-status .card { padding: .85rem; border-radius: .95rem }
+#vm-status .card h2 { font-size: .94rem }
+#ram-value { color: var(--ram-color) }
+#storage-value { color: var(--storage-color) }
+.chart { background: repeating-linear-gradient(to top, var(--border) 0 1px, transparent 1px 25%), var(--bg); border: none; height: 10vh }
+.chat-picker-option:has(:checked), .check:has(:checked) { background: #edf6f0; border-color: #92beaa }
+
+/* Goals and preferences */
+.panel { container-type: inline-size }
+.goal-stack { display: grid; gap: 1rem; min-width: 0 }
+.columns { align-items: start; gap: 1rem }
+.count { display: inline-block; vertical-align: middle; padding: .12rem .45rem; color: var(--muted); font-size: .76rem; background: var(--panel); border-radius: 1rem }
+#goal-form, #run-detail:not(:empty) { padding-top: 1rem; border-top: 1px solid var(--border) }
+#run-detail pre { border-radius: .75rem; padding: .8rem; background: var(--bg); font-size: .92rem }
+#runs .row > span { min-width: 8rem; font-weight: 600 }
+.run-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; font-size: .78rem; font-weight: 400; margin-top: .35rem }
+.run-state { background: var(--panel); color: var(--mint); padding: .12rem .5rem; border-radius: .4rem; font-weight: 600; text-transform: capitalize }
+.run-state:is([data-state=failed],[data-state=interrupted]) { background: #fbeae7; color: #983b2d }
+.run-state:is([data-state=queued],[data-state=running]) { background: #e7effb; color: #365e9b }
+.row button { min-height: 38px; font-size: .86rem; padding: .4rem .65rem }
+.fields { gap: .95rem }
+.fields label, legend { font-weight: 550; font-size: .9rem }
+.fields :is(select,input,textarea) { font-weight: 400; font-size: 1rem; background-color: #fafcf9 }
+.fields input[type=checkbox], .chat-picker-option input { width: 18px; height: 18px; flex: none }
+.fields .check { border: 1px solid var(--border); gap: .65rem; border-radius: .75rem; padding: .8rem; cursor: pointer }
+.fields .check small { display: block; margin-top: .2rem; font-size: .84rem; font-weight: 400 }
+.days .check { padding: .35rem .5rem; gap: .3rem; font-size: .85rem }
+.days { gap: .4rem }
+fieldset { margin: 0; padding: .65rem }
+#schedule-goal { color: var(--mint); overflow-wrap: anywhere }
+#view-settings { max-width: 940px }
+.settings-nav { gap: .25rem }
+.settings-nav button { border-color: transparent; background: transparent; font-size: .9rem; padding-inline: .8rem }
+.settings-nav button[aria-current=true] { background: #daede2; border-color: transparent }
+.settings-card summary { font-weight: 600; color: var(--mint) }
+.settings-card p, .row, .fields label { overflow-wrap: anywhere }
+@container (min-width: 670px) {
+  #model-form, #recurring-fields { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  #model-form > label:has(#model-url), #model-form .actions, #recurring-fields fieldset { grid-column: 1 / -1 }
+}
+@container (max-width: 660px) {
+  .columns { grid-template-columns: minmax(0, 1fr) }
+}
+@media (max-width: 700px) {
+  .view { padding: .7rem .8rem }
+  .mobile-nav :is(button,a) { flex-direction: column; font-size: .72rem; gap: .12rem; padding: 0 }
+  .top-metric { border-left: 0; background: var(--bg); border-radius: .5rem }
+  .settings-nav button { min-height: 40px; padding: .3rem .55rem; font-size: .86rem }
+  .chat { gap: .5rem }
+  .chat-head { row-gap: .35rem; padding-bottom: .4rem }
+  .chat-head h1 { font-size: 1rem }
+  .chat-context { font-size: .74rem }
+  .message.assistant { padding: .7rem }
+  .composer { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: .25rem; padding: .35rem }
+  .compose-body { display: contents }
+  .compose-tabs, .picker-selected { grid-column: 1/-1 }
+  .compose-tabs button { font-size: .77rem; padding-inline: .42rem }
+  .compose-actions { grid-column: 2; grid-row: auto }
+  .composer textarea, #draft-preview { grid-column: 1; max-height: 19dvh; min-height: 50px }
+  #send { padding-inline: .75rem }
+  #send svg { display: none }
+  #disconnect-turn { font-size: .8rem; padding: .3rem }
+  .chat:has(#approval:not([hidden])) :is(.compose-body, #send) { display: none }
+  .chat:has(#approval:not([hidden])) .composer { background: transparent; padding: 0; border: 0; box-shadow: none }
+  #approval { max-height: 42dvh; overflow: auto }
+  dialog { padding: .95rem }
 }

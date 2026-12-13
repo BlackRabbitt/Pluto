@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light">
   <title>Pluto</title>
   <link rel="icon" href="/pluto-icon.png">
   <link rel="stylesheet" href="/app.css">
@@ -27,8 +27,8 @@
   <div class="workspace">
     <aside id="conversations" aria-label="Conversations">
       <nav class="desktop-nav" aria-label="Primary">
-        <button data-view="chat">Chat</button><button data-view="jobs">Jobs</button>
-        <button data-view="settings">Settings</button><a href="/memory">Memory</a>
+        <button data-view="chat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14a4 4 0 0 1-4 4H9l-5 3V7a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4z M8 9h8 M8 13h5"/></svg>Chat</button><button data-view="jobs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h2l2-2 M4 12h2l2-2 M4 18h2l2-2 M12 5h8 M12 11h8 M12 17h8"/></svg>Jobs</button>
+        <button data-view="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m5 0h10M3 17h10m5 0h3 M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M18 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0"/></svg>Settings</button><a href="/memory"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M18 12a6 6 0 1 1-12 0 6 6 0 1 1 12 0 M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg>Memory</a>
       </nav>
       <section class="recents">
         <p class="label">Conversations</p>
@@ -73,38 +73,40 @@
             <textarea id="prompt" rows="2" placeholder="Message Pluto…" aria-label="Message Pluto" required maxlength="64000"></textarea>
             <div id="draft-preview" class="markdown-content" role="region" aria-label="Markdown preview" hidden></div>
           </div>
-          <div class="compose-actions"><button type="submit" class="primary" id="send">Send</button>
+          <div class="compose-actions"><button type="submit" class="primary" id="send">Send<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
           <button type="button" id="disconnect-turn" hidden>Disconnect</button></div>
         </form>
       </section>
       <section class="view panel" id="view-jobs" aria-labelledby="jobs-title" hidden>
-        <header class="view-head"><h1 id="jobs-title">Jobs</h1><button id="refresh-jobs">Refresh</button></header>
+        <header class="view-head"><div><p class="label">Automation</p><h1 id="jobs-title">Jobs</h1></div><button id="refresh-jobs">Refresh</button></header>
         <div class="columns">
-          <section class="card"><h2>Saved goals</h2><div id="goals"></div>
-            <form id="goal-form" class="fields">
-              <label>Goal ID <input id="goal-id" required placeholder="workspace-roundup"></label>
-              <label>Prompt <textarea id="goal-prompt" rows="3" required maxlength="64000"></textarea></label>
-              <div class="actions"><button class="primary">Save goal</button><button id="run-goal" type="button" disabled>Run now</button></div>
-            </form>
-          </section>
-          <section class="card"><h2>Recent runs</h2><div id="runs"></div><div id="run-detail"></div></section>
+          <div class="goal-stack">
+            <section class="card"><h2>Saved goals <span id="goal-count" class="count"></span></h2><div id="goals"></div>
+              <form id="goal-form" class="fields"><p class="label" id="goal-heading">New goal</p>
+                <label>Goal ID <input id="goal-id" required placeholder="workspace-roundup"></label>
+                <label>Prompt <textarea id="goal-prompt" placeholder="What should Pluto do?" rows="3" required maxlength="64000"></textarea></label>
+                <div class="actions"><button class="primary">Save goal</button><button id="run-goal" type="button" disabled>Run now</button></div>
+              </form>
+            </section>
+            <section class="card schedule" id="schedule-card" hidden>
+              <h2>Schedule <span id="schedule-goal"></span></h2>
+              <form id="schedule-form" class="fields">
+                <label>Frequency <select id="schedule-kind"><option value="disabled">Off</option><option value="once">Once</option><option value="recurring">Recurring</option></select></label>
+                <label id="once-fields" hidden>Date and time <input id="once-at" type="datetime-local"><small id="once-zone"></small></label>
+                <div id="recurring-fields" class="fields" hidden>
+                  <label>Time <input id="recurring-time" type="time"></label>
+                  <label>Time zone <input id="timezone" placeholder="Europe/Berlin" list="timezones"><datalist id="timezones"></datalist></label>
+                  <fieldset><legend>Days <small>(none selected = every day)</small></legend><div class="days" id="weekdays"></div></fieldset>
+                </div>
+                <button type="submit" class="primary">Save schedule</button>
+              </form>
+            </section>
+          </div>
+          <section class="card"><h2>Recent runs <span id="run-count" class="count"></span></h2><div id="runs"></div><div id="run-detail"></div></section>
         </div>
-        <section class="card schedule" id="schedule-card" hidden>
-          <h2>Schedule <span id="schedule-goal"></span></h2>
-          <form id="schedule-form" class="fields">
-            <label>Frequency <select id="schedule-kind"><option value="disabled">Off</option><option value="once">Once</option><option value="recurring">Recurring</option></select></label>
-            <label id="once-fields" hidden>Date and time <input id="once-at" type="datetime-local"><small id="once-zone"></small></label>
-            <div id="recurring-fields" class="fields" hidden>
-              <label>Time <input id="recurring-time" type="time"></label>
-              <label>Time zone <input id="timezone" placeholder="Europe/Berlin" list="timezones"><datalist id="timezones"></datalist></label>
-              <fieldset><legend>Days <small>(none selected = every day)</small></legend><div class="days" id="weekdays"></div></fieldset>
-            </div>
-            <button type="submit" class="primary">Save schedule</button>
-          </form>
-        </section>
       </section>
       <section class="view panel" id="view-settings" aria-labelledby="settings-title" hidden>
-        <header class="view-head"><h1 id="settings-title">Settings</h1><button id="refresh-settings">Reload</button></header>
+        <header class="view-head"><div><p class="label">Preferences</p><h1 id="settings-title">Settings</h1></div><button id="refresh-settings">Reload</button></header>
         <nav class="settings-nav" aria-label="Settings sections">
           <button type="button" data-settings="model" aria-current="true">Model</button>
           <button type="button" data-settings="skills" aria-current="false">Skills</button>
@@ -172,10 +174,10 @@
         </section>
         <section class="card settings-card" id="settings-memory" hidden>
           <h2>Memory</h2>
-          <p class="muted">Short-term memory summarizes recent chat activity. Long-term memory saves searchable facts across chats.</p>
+          <p class="muted">Choose how Pluto remembers conversations.</p>
           <form id="memory-form" class="fields" inert>
-            <label class="check"><input id="stm" type="checkbox"> Short-term memory</label>
-            <label class="check"><input id="ltm" type="checkbox"> Long-term memory</label>
+            <label class="check"><input id="stm" type="checkbox"> <span>Short-term memory<small>Summarize earlier messages and retrieve originals on request.</small></span></label>
+            <label class="check"><input id="ltm" type="checkbox"> <span>Long-term memory<small>Build searchable facts and connect related memories across chats.</small></span></label>
             <div class="actions"><button type="submit" class="primary">Save memory settings</button><a href="/memory">Open Explorer</a></div>
           </form>
         </section>
@@ -183,8 +185,8 @@
     </main>
   </div>
   <nav class="mobile-nav" aria-label="Primary">
-    <button data-view="chat">Chat</button><button data-view="jobs">Jobs</button>
-    <button data-view="settings">Settings</button><a href="/memory">Memory</a>
+    <button data-view="chat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14a4 4 0 0 1-4 4H9l-5 3V7a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4z M8 9h8 M8 13h5"/></svg>Chat</button><button data-view="jobs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h2l2-2 M4 12h2l2-2 M4 18h2l2-2 M12 5h8 M12 11h8 M12 17h8"/></svg>Jobs</button>
+    <button data-view="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m5 0h10M3 17h10m5 0h3 M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M18 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0"/></svg>Settings</button><a href="/memory"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M18 12a6 6 0 1 1-12 0 6 6 0 1 1 12 0 M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg>Memory</a>
   </nav>
   <dialog id="chat-picker-dialog" aria-labelledby="chat-picker-title">
     <header class="view-head"><h1 id="chat-picker-title">Skills and tools</h1><button id="chat-picker-close" type="button">Done</button></header>
@@ -193,7 +195,7 @@
     <div id="chat-picker-results"></div>
   </dialog>
   <dialog id="vm-status" aria-labelledby="vm-title">
-    <header class="view-head"><h1 id="vm-title">VM Status</h1><form method="dialog"><button>Close</button></form></header>
+    <header class="view-head"><div><p class="label">Machine</p><h1 id="vm-title">VM Status</h1></div><form method="dialog"><button>Close</button></form></header>
     <p id="metrics-info" role="status">Last 60 seconds · updates every 2 seconds</p>
     <section class="card"><h2>CPU <output id="cpu-value">—</output></h2><svg id="cpu-chart" class="chart" viewBox="0 0 300 80" aria-label="VM CPU usage over the last minute" role="img"></svg></section>
     <section class="card"><h2>RAM <output id="ram-value">—</output></h2><svg id="ram-chart" class="chart ram" viewBox="0 0 300 80" aria-label="VM RAM usage over the last minute" role="img"></svg></section>

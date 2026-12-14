@@ -174,6 +174,7 @@ async function run() {
     await wide.getByRole('textbox', { name: 'Message Pluto' }).fill('Approve lookup');
     await wide.getByRole('button', { name: 'Send' }).click();
     await wide.getByRole('heading', { name: 'Tool approval required' }).waitFor();
+    await wide.locator('#transcript > .message.user + .turn-activity').waitFor();
     await wide.getByRole('button', { name: 'Run once' }).click();
     await wide.getByText('Lookup approved and completed').waitFor();
 
@@ -220,6 +221,7 @@ async function run() {
     assert.equal(await wide.locator('#chat-picker-button').getAttribute('data-selected-count'), '0');
     assert.equal(await wide.locator('#chat-picker-tools').getAttribute('data-selected-count'), '0');
     const activity = wide.locator('.turn-activity').last();
+    await wide.locator('#transcript > .message.user + .turn-activity + .message.assistant').waitFor();
     assert.equal(await activity.locator('.turn-activity-loaded').count(), 2);
     assert.equal(await activity.locator('.turn-activity-succeeded').count(), 1);
     assert.equal(await activity.getByText('Result preview').count(), 1);

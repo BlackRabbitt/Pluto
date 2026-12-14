@@ -583,7 +583,7 @@ fn ring_wraps_and_nearness_alone_cannot_merge_subjects() -> Result<()> {
             .collect::<Vec<_>>(),
         ["beta", "zulu"]
     );
-    assert!(build_pending(&f.store.connection, &focus)?.is_none());
+    assert!(build_pending(&f.store.connection, &focus)?.0.is_none());
     Ok(())
 }
 

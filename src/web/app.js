@@ -245,8 +245,8 @@ function renderTranscript() {
   }
   for (const [index, [role, text]] of state.history.entries()) {
     if (role === 'user') { showActivity(); userIndex = index; }
-    if (role === 'user' || role === 'assistant') rows.push(messageNode(role, text, state.timestamps[index]));
     if (role === 'assistant') showActivity();
+    if (role === 'user' || role === 'assistant') rows.push(messageNode(role, text, state.timestamps[index]));
   }
   showActivity();
   transcript.replaceChildren(...rows);

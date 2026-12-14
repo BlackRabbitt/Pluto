@@ -541,10 +541,13 @@ fn repeats_previous(connection: &Connection, candidate: &Parent, pool: &[Parent]
     Ok(false)
 }
 
-fn build_pending(connection: &Connection, pending: &Parent) -> Result<Option<Brief>> {
+fn build_pending(
+    connection: &Connection,
+    pending: &Parent,
+) -> Result<(Option<Brief>, &'static str)> {
     let mut pool = candidate_pool(connection, pending)?;
     if pending.depth == 0 && repeats_previous(connection, pending, &pool)? {
-        return Ok(None);
+        return Ok((None, "repeated_quote"));
     }
     // First extend the strongest compatible earlier brief. Later parents remain
     // raw facts to keep stale-brief checks and outward links unambiguous.
@@ -552,15 +555,28 @@ fn build_pending(connection: &Connection, pending: &Parent) -> Result<Option<Bri
         for older in &pool {
             if let Some(brief) = prepare_brief(connection, older, pending, true)? {
                 if duplicate_brief(connection, &brief)? {
-                    return Ok(None);
+                    return Ok((None, "already_covered"));
                 }
-                return Ok(Some(brief));
+                return Ok((Some(brief), "candidate"));
             }
         }
     }
     // Re-enqueued briefs and late arriving older originals can grow into the
     // earliest already-known newer event even when it is no longer scheduled.
     pool.sort_by_key(|leaf| (leaf.observed_at_ms, leaf.message_seq, leaf.id));
+    let reason = if pool.is_empty() {
+        "no_neighbors"
+    } else if pending.depth > 0
+        && !pool
+            .iter()
+            .any(|n| n.depth == 0 && n.active && precedes(pending, n))
+    {
+        "no_later_observation"
+    } else if pending.depth == 0 && !pool.iter().any(|n| n.depth == 0 && compatible(pending, n)) {
+        "no_compatible_fact"
+    } else {
+        "no_new_supported_timeline"
+    };
     for newer in &pool {
         if newer.depth == 0 && repeats_previous(connection, newer, &pool)? {
             continue;
@@ -568,10 +584,10 @@ fn build_pending(connection: &Connection, pending: &Parent) -> Result<Option<Bri
         if let Some(brief) = prepare_brief(connection, pending, newer, true)?
             && !duplicate_brief(connection, &brief)?
         {
-            return Ok(Some(brief));
+            return Ok((Some(brief), "candidate"));
         }
     }
-    Ok(None)
+    Ok((None, reason))
 }
 
 fn insert_brief(
@@ -676,6 +692,7 @@ fn historical_prefix(connection: &Connection, pending: &Parent, now: i64) -> Res
 struct Consolidated {
     chat_id: String,
     depth: Option<u32>,
+    outcome: &'static str,
 }
 
 impl LtmStore {
@@ -686,7 +703,7 @@ impl LtmStore {
         let Some(pending) = next_pending(&transaction, now)? else {
             return Ok(None);
         };
-        let mut candidate = build_pending(&transaction, &pending)?;
+        let (mut candidate, mut outcome) = build_pending(&transaction, &pending)?;
         if candidate.as_ref().is_none_or(|brief| brief.depth == 1)
             && let Some(backfill) = historical_prefix(&transaction, &pending, now)?
             && !duplicate_brief(&transaction, &backfill)?
@@ -699,6 +716,7 @@ impl LtmStore {
         )?;
         let mut depth = None;
         if let Some(brief) = candidate {
+            outcome = "already_stored";
             let mut covered = active_subsets(&transaction, &brief)?;
             if brief.older.depth > 0 {
                 covered.push(brief.older.id);
@@ -711,6 +729,7 @@ impl LtmStore {
                         [predecessor],
                     )?;
                 }
+                outcome = "saved";
                 depth = Some(brief.depth);
             }
         }
@@ -718,6 +737,7 @@ impl LtmStore {
         Ok(Some(Consolidated {
             chat_id: pending.chat_id,
             depth,
+            outcome,
         }))
     }
 
@@ -790,7 +810,7 @@ pub(super) async fn process_one(
             } else {
                 "ltm_connection_rejected"
             },
-            || json!({"method":"verified_timeline","depth":saved.depth}),
+            || json!({"method":"verified_timeline","depth":saved.depth,"outcome":saved.outcome}),
         );
     }
     Ok(())

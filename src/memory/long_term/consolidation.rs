@@ -111,8 +111,14 @@ fn distinctive(text: &str) -> bool {
 }
 
 fn compatible(left: &Parent, right: &Parent) -> bool {
-    if left.key.starts_with("verified-setting-") || right.key.starts_with("verified-setting-") {
+    if [&left.key, &right.key]
+        .iter()
+        .any(|key| key.starts_with("verified-setting-") || key.starts_with(constraints::PREFIX))
+    {
         return false;
+    }
+    if left.key.starts_with("user-event-") || right.key.starts_with("user-event-") {
+        return left.chat_id == right.chat_id && left.key == right.key;
     }
     let le = scope(left.entity.as_deref());
     let re = scope(right.entity.as_deref());

@@ -106,6 +106,7 @@ pub(super) fn useful(work: &Work, text: &str) -> bool {
     !text.is_empty()
         && text.len() <= MAX_BRIEF_BYTES
         && !contains_secret_marker(text)
+        && !grounding::instruction(text)
         && !text.contains("<|")
         && normalize_node_key(text) != normalize_node_key(&work.node.content)
         && !work

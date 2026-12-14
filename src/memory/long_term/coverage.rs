@@ -68,7 +68,7 @@ fn pending_matches(path: &Path, query: &str) -> Result<Vec<serde_json::Value>> {
     let mut out = vec![];
     for row in rows {
         let (reference, text, time, index) = row?;
-        if !contains_secret_marker(&text) {
+        if !contains_secret_marker(&text) && outer_recall::relevant(query, &text) {
             out.push(json!({"source_reference":reference,"observed_at_ms":time,"message_seq":index,"excerpt":text.chars().take(360).collect::<String>()}));
             if out.len() == 3 {
                 break;

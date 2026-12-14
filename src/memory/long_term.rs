@@ -23,7 +23,12 @@ use tokio::sync::mpsc;
 mod clock_neighborhood;
 mod clock_recall;
 mod consolidation;
+mod constraints;
+#[cfg(test)]
+mod correctness_tests;
 pub mod coverage;
+mod grounding;
+mod outer_recall;
 mod semantic;
 pub use clock_recall::{recall_clock_fact, recall_inner};
 mod recovery;
@@ -1176,6 +1181,9 @@ fn archive_only_tool_result(source: &LtmSource) -> bool {
     if source.source_kind != "tool_result" {
         return false;
     }
+    if grounding::failed_tool(source.tool_status.as_deref(), &source.content) {
+        return true;
+    }
     match source.tool_name.as_deref() {
         Some("find_tools" | "find_skills" | "recall_memory" | "read_chat_history") => true,
         Some("terminal") if source.tool_status.as_deref() == Some("succeeded") => {
@@ -1383,6 +1391,7 @@ struct ExtractedFact {
     content: String,
     #[serde(skip)]
     source_ref: String,
+    #[serde(default)]
     active_evidence_id: String,
     supporting_evidence_ids: Vec<String>,
     #[serde(skip)]
@@ -1718,6 +1727,8 @@ async fn extract(
     }
     if let Some(fact) = explicit_retention_setting(messages, chunk)
         .or_else(|| explicit_daily_page_deadline(messages, chunk))
+        .or_else(|| constraints::task_limit(messages, chunk))
+        .or_else(|| constraints::user_event(messages, chunk))
     {
         trace.record(
             "ltm_explicit_verified_setting",
@@ -1938,7 +1949,7 @@ async fn extract_once(
             "ACTIVE SOURCE\n{header}\n{active_passages}\nNEARBY MESSAGES\n{conversation_context}\nPRIOR RELATED SOURCES\n{related}{correction}"
         );
         let prompt = ltm_prompt(
-            "Extract only reusable memories supported by the active source. Return [] for routine commands, generic summaries, and unsupported claims. Use a stable key based on the named subject and purpose. Keep dates and lifecycle stages out of the key. Use standing for a persistent fact, intent for a plan, progress for a meaningful step, and outcome for a reported completion or abandonment. A user request or an assistant promise alone supports intent. A user or assistant report can support an attributed outcome when it explicitly says what happened. Name the subject in the claim. Include an explicit caveat that changes future recall as a short second sentence and cite its passage. Set active_evidence_id from ACTIVE SOURCE. Cite up to two distinct additional passages in supporting_evidence_ids when they support a detail. Use hidden_layers for optional supported detail or return an empty array. Omit credentials. Return the JSON array only.",
+            "Extract only reusable memories supported by the active source. Return [] for routine commands, generic summaries, and unsupported claims. Use a stable key based on the named subject and purpose. Keep dates and lifecycle stages out of the key. Use standing for a persistent fact, intent for a plan, progress for a meaningful step, and outcome for a reported completion or abandonment. A user request or an assistant promise alone supports intent. A user or assistant report can support an attributed outcome when it explicitly says what happened. Name the subject in the claim. Include an explicit caveat that changes future recall as a short second sentence and cite its passage. The program binds a single active passage. If there are multiple active passages, select the supporting active_evidence_id. Never infer a permanent preference from a single request. Cite up to two distinct additional passages in supporting_evidence_ids when they support a detail. Use hidden_layers for optional supported detail or return an empty array. Omit credentials. Return the JSON array only.",
             "ACTIVE SOURCE shows what changed and who reported it. NEARBY MESSAGES and PRIOR RELATED SOURCES are earlier evidence: use them for continuity only when they concern the same subject. A shared name alone is not proof of the same subject. Never promote a prior plan into a completed outcome.",
             &document,
         );
@@ -1983,7 +1994,7 @@ async fn extract_once(
             "input_token_budget": LTM_PROMPT_TOKENS,
         })
     });
-    let request_body = json!({
+    let mut request_body = json!({
         "prompt": prompt,
         "n_predict": LTM_OUTPUT_TOKENS,
         "temperature": 0.1,
@@ -2026,6 +2037,24 @@ async fn extract_once(
                 }
         }
     });
+    if active_spans.len() == 1 {
+        let items = &mut request_body["json_schema"]["items"];
+        items["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("active_evidence_id");
+        items["required"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|key| key != "active_evidence_id");
+        let ids = spans.iter().skip(1).map(|s| &s.id).collect::<Vec<_>>();
+        let support = &mut items["properties"]["supporting_evidence_ids"];
+        if ids.is_empty() {
+            *support = json!({"type":"array","maxItems":0,"items":{"type":"string"}});
+        } else {
+            support["items"]["enum"] = json!(ids);
+        }
+    }
     let output = model_output(
         client,
         request_body,
@@ -2225,6 +2254,10 @@ async fn verify_fact_checked(
     attempt: u32,
     active_role: Option<&str>,
 ) -> std::result::Result<bool, ExtractFailure> {
+    if !grounding::eligible(fact, active_role) {
+        trace.record("ltm_candidate_rejected",||json!({"source_ref":fact.source_ref,"attempt":attempt,"failure_kind":"unsupported_fields"}));
+        return Ok(false);
+    }
     if !candidate_has_word_overlap(fact) {
         trace.record(
             "ltm_candidate_low_word_overlap",
@@ -2347,6 +2380,9 @@ fn parse_facts(
             fact.key.len() <= 128
                 && !normalized_key.is_empty()
                 && !normalized_key.starts_with("verified-setting-")
+                && !normalized_key.starts_with(constraints::PREFIX)
+                && !normalized_key.starts_with("isolated-")
+                && !normalized_key.starts_with("user-event-")
                 && !matches!(
                     normalized_key.as_str(),
                     "active-id"
@@ -2438,10 +2474,17 @@ fn parse_facts(
                     .is_none_or(|value| !contains_secret_marker(value)),
             "LTM metadata resembles a credential"
         );
-        let ids = std::iter::once(fact.active_evidence_id.as_str())
-            .chain(fact.supporting_evidence_ids.iter().map(String::as_str));
-        fact.evidence = resolve_evidence(ids, spans)?;
-        fact.source_ref = source_ref.to_owned();
+        ensure!(
+            !grounding::contaminated(&fact),
+            "Invalid LTM fact: copied extraction guidance"
+        );
+        grounding::bind(&mut fact, spans, source_ref)?;
+        if fact.category == "user_preference" && !grounding::preference(&fact.evidence[0].quote) {
+            fact.category = "context".into();
+            if fact.stage == MemoryStage::Standing {
+                fact.stage = MemoryStage::Intent;
+            }
+        }
         ensure!(
             matches!(
                 fact.category.as_str(),
@@ -2990,6 +3033,9 @@ impl LtmStore {
             tx.pragma_update(None, "user_version", SYNTHESIS_SCHEMA_VERSION)?;
             tx.commit()?;
         }
+        if schema_version < grounding::VERSION {
+            grounding::migrate(&mut connection)?;
+        }
         Ok(Self { connection })
     }
 
@@ -3168,7 +3214,7 @@ impl LtmStore {
              ORDER BY bm25(ltm_source_fts),s.timestamp_ms DESC,s.source_id DESC LIMIT ?2",
         )?;
         let rows =
-            statement.query_map(params![match_query, i64::try_from(limit.min(5))?], |row| {
+            statement.query_map(params![match_query, i64::try_from(limit.min(24))?], |row| {
                 Ok(LtmSourceHit {
                     source_ref: row.get(0)?,
                     chat_id: row.get(1)?,
@@ -3267,7 +3313,10 @@ impl LtmStore {
 
     fn resolve_clock_key(connection: &Connection, fact: &ExtractedFact) -> Result<String> {
         let predicted = normalize_node_key(&fact.key);
-        if fact.stage == MemoryStage::Standing {
+        if fact.stage == MemoryStage::Standing
+            || predicted.starts_with("user-event-")
+            || predicted.starts_with(constraints::PREFIX)
+        {
             return Ok(predicted);
         }
 
@@ -3284,8 +3333,8 @@ impl LtmStore {
         let mut statement = connection.prepare_cached(
             "SELECT DISTINCT f.clock_key
              FROM ltm_sources s JOIN ltm_fact_sources links USING(source_id)
-             JOIN ltm_facts f USING(fact_id)
-             WHERE s.source_ref=?1 AND f.clock_depth=0 AND f.clock_stage IN ('intent','progress','outcome')",
+             JOIN ltm_attributed_facts f USING(fact_id)
+             WHERE s.source_ref=?1 AND f.clock_key NOT LIKE 'task-limit-%' AND f.clock_key NOT LIKE 'user-event-%' AND f.clock_depth=0 AND f.clock_stage IN ('intent','progress','outcome')",
         )?;
         for evidence in &fact.evidence {
             if evidence.source_ref == fact.source_ref {
@@ -3352,7 +3401,11 @@ impl LtmStore {
     ) -> Result<()> {
         let mut seen = std::collections::BTreeSet::new();
         for fact in facts {
-            let clock_key = Self::resolve_clock_key(transaction, &fact)?;
+            if !grounding::persistable(transaction, &fact)? {
+                continue;
+            }
+            let key = Self::resolve_clock_key(transaction, &fact)?;
+            let clock_key = grounding::scoped_key(transaction, chat_id, key, &fact)?;
             let kind = if fact.verified_retract {
                 "retract"
             } else {
@@ -3435,7 +3488,7 @@ impl LtmStore {
                 params![chat_id, i64::try_from(start)?, i64::try_from(end)?, fact_key, fact.category, fact.entity, fact.topic,
                     fact.content, supersedes, CLOCK_VERSION, now, source_ref,
                     serde_json::to_string(&hierarchy)?, serde_json::to_string(&hidden_layers)?,
-                    serde_json::to_string(&fact.evidence)?, clock_key, clock_stage, status, (current && !clock_key.starts_with("verified-setting-")).then_some(now)],
+                    serde_json::to_string(&fact.evidence)?, clock_key, clock_stage, status, (current && !clock_key.starts_with("verified-setting-") && !clock_key.starts_with(constraints::PREFIX)).then_some(now)],
             )?;
             if inserted == 0 {
                 continue;
@@ -3600,7 +3653,7 @@ impl LtmStore {
                     COUNT(DISTINCT version.fact_id),COUNT(DISTINCT fs.source_id),
                     latest.hidden_layers_json,src.timestamp_ms
              FROM ltm_attributed_facts latest
-             JOIN ltm_facts version ON version.clock_key=latest.clock_key
+             JOIN ltm_attributed_facts version ON version.clock_key=latest.clock_key
              LEFT JOIN ltm_fact_sources fs ON fs.fact_id=version.fact_id
              LEFT JOIN ltm_sources src ON src.source_ref=latest.source_ref
              WHERE latest.status='active' AND latest.clock_key IS NOT NULL AND latest.clock_depth=0
@@ -3881,19 +3934,18 @@ pub async fn search_outer_facts(
     topic: Option<String>,
     limit: usize,
 ) -> Result<Vec<LtmFact>> {
+    Ok(recall_outer(path, query, topic, limit, false).await?.0)
+}
+
+pub async fn recall_outer(
+    path: PathBuf,
+    query: String,
+    topic: Option<String>,
+    limit: usize,
+    include_sources: bool,
+) -> Result<(Vec<LtmFact>, Vec<LtmSourceHit>)> {
     tokio::task::spawn_blocking(move || {
-        let mut results = LtmStore::open(&path)?.search_at_depth(
-            &query,
-            topic.as_deref(),
-            None,
-            limit,
-            false,
-            true,
-        )?;
-        for fact in &mut results {
-            omit_old_detail(fact);
-        }
-        Ok(results)
+        LtmStore::open(&path)?.recall_outer(&query, topic.as_deref(), limit, include_sources)
     })
     .await?
 }
@@ -3965,7 +4017,7 @@ pub async fn search_sources(
     query: String,
     limit: usize,
 ) -> Result<Vec<LtmSourceHit>> {
-    tokio::task::spawn_blocking(move || LtmStore::open(&path)?.search_sources(&query, limit))
+    tokio::task::spawn_blocking(move || LtmStore::open(&path)?.search_sources(&query, limit.min(5)))
         .await?
 }
 
@@ -4544,7 +4596,6 @@ mod context_tests {
                 [
                     "fixture:message:0",
                     "fixture:tool:text",
-                    "fixture:tool:error",
                     "fixture:tool:result"
                 ]
             );
@@ -4619,7 +4670,9 @@ mod context_tests {
                     index == 1,
                 );
             }
-            for bad_ids in [&["S1"][..], &["S1", "S2"], &["S2", "S2"], &["S2", "S99"]] {
+            let deduped = parse_facts(&fact(&["S2", "S2"]), &spans, "test:message:1")?;
+            assert_eq!(deduped[0].evidence.len(), 1);
+            for bad_ids in [&["S1"][..], &["S1", "S2"], &["S2", "S99"]] {
                 assert!(parse_facts(&fact(bad_ids), &spans, "test:message:1").is_err());
             }
             let mut heading: serde_json::Value = serde_json::from_str(&fact(&["S2", "S1"]))?;

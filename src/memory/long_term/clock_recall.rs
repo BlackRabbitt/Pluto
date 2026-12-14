@@ -21,11 +21,11 @@ fn fact_reference(id: i64, source: &str) -> String {
     format!("fact:{id}:{source}")
 }
 
-fn query_anchors(query: &str) -> Vec<String> {
+pub(super) fn query_anchors(query: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
     query
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| s.chars().count() > 1)
+        .filter(|s| s.chars().count() > 1 || s.starts_with(|c: char| c.is_ascii_digit()))
         .map(str::to_lowercase)
         .filter(|s| {
             !matches!(

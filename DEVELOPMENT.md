@@ -80,8 +80,8 @@ This checks local HTTP/WebSocket behavior and desktop/mobile Chromium layouts. I
 
 ### Verified memory restart checks
 
-With the local memory model healthy on port 18092, run both the retention and
-daily page deadline fixtures against saved chats, the LTM worker, and the real
+With the local memory model healthy on port 18092, run the retention, deadline
+and task limit fixtures against saved chats, the LTM worker, and the real
 recall tool. Each phase runs in a fresh process against the same SQLite store.
 
 ```sh
@@ -93,6 +93,19 @@ The daily page deadline fixture covers an explicit 07:30 CET assertion, an
 that must not override the current fact. The verified path only handles
 unambiguous statements about the daily page deadline with an explicit UTC,
 CET, or CEST time. It does not change schedules or backfill processed chats.
+
+The task limit fixture corrects words to characters, reopens the store, and
+checks that a separate conversation about hashtags keeps a separate history.
+Run `cargo test --locked --lib correctness_tests` for offline evidence, scope,
+migration and false-recall checks.
+
+Database version 10 records excluded fact IDs and reasons in `ltm_quarantine`.
+The original facts, links and archive remain available for inspection. The
+read view excludes those facts and dependent summaries. Migration removes
+failed tool results from the extraction retry queue and reconstructs narrowly
+recognized output limits from already processed user messages. It leaves both
+bookmarks intact. When assessing an upgrade, compare current facts and archive
+matches separately. A source excerpt alone does not establish a current fact.
 
 ### Failed extraction recovery
 

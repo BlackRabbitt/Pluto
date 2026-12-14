@@ -688,14 +688,14 @@ impl<'a> ToolSet<'a> {
         if !pending.is_empty() {
             response.insert("pending_user_sources".into(), json!(pending));
         }
-        let facts =
-            long_term::search_outer_facts(path.clone(), text.to_owned(), query.topic, limit)
-                .await?;
-        let sources = if query.include_sources || facts.is_empty() {
-            long_term::search_sources(path, text.to_owned(), 3).await?
-        } else {
-            Vec::new()
-        };
+        let (facts, sources) = long_term::recall_outer(
+            path,
+            text.to_owned(),
+            query.topic,
+            limit,
+            query.include_sources,
+        )
+        .await?;
         if facts.is_empty() && sources.is_empty() && response.is_empty() {
             return Ok("No relevant long-term memories found for query.".into());
         }

@@ -46,7 +46,7 @@ const DEADLINE: Fixture = Fixture {
 };
 const OTHER: &str = "I set Project Birch nightly snapshot retention to 21 days.";
 
-async fn write(d: &Path, case: &Fixture, message: &str, append: bool) -> Result<()> {
+async fn write(d: &Path, message: &str, append: bool) -> Result<()> {
     let settings = d.join("tools.toml");
     if !settings.exists() {
         fs::write(&settings, "long_term_memory = true\n")?;
@@ -61,7 +61,7 @@ async fn write(d: &Path, case: &Fixture, message: &str, append: bool) -> Result<
         .unwrap_or_else(ChatHistory::default);
     history.push("user", message.into());
     let saved = store.save(path, &history)?;
-    if message == case.first {
+    if !append && !path_file.exists() {
         fs::write(
             path_file,
             saved.path.to_str().context("chat path encoding")?,
@@ -203,6 +203,77 @@ async fn read(d: &Path, case: &Fixture, corrected: bool) -> Result<()> {
     Ok(())
 }
 
+// Each write, correction, and lookup runs in a fresh process. The second
+// conversation deliberately starts with the same number in another unit.
+async fn task_phase(d: &Path, phase: &str) -> Result<()> {
+    match phase {
+        "write" => write(d, "90 words", false).await,
+        "correct" => write(d, "Actually, 90 characters.", true).await,
+        "other" => write(d, "90 hashtags", false).await,
+        "read" | "again" | "guarded" => {
+            let config = Config {
+                long_term_memory: true,
+                ltm_store_path: Some(d.join("ltm_store.sqlite")),
+                ..Config::default()
+            };
+            let tools = ToolSet::connect(&config, |_| {}).await;
+            let response: Value = serde_json::from_str(
+                &tools
+                    .call("recall_memory", json!({"query":"90 words"}))
+                    .await?,
+            )?;
+            let facts = response["memories"]
+                .as_array()
+                .context("missing task limit")?;
+            assert_eq!(facts.len(), 1);
+            let f = &facts[0];
+            assert_eq!(f["stage"], "intent");
+            assert_eq!(f["category"], "context");
+            let expected = if phase == "read" {
+                "90 words"
+            } else {
+                "90 characters"
+            };
+            assert!(f["content"].as_str().unwrap().contains(expected));
+            let history: Value = serde_json::from_str(
+                &tools
+                    .call("recall_memory", json!({"reference":f["recall_reference"]}))
+                    .await?,
+            )?;
+            let versions = history["topic_history"].as_array().unwrap();
+            assert_eq!(versions.len(), if phase == "read" { 1 } else { 2 });
+            assert_eq!(versions[0]["current"], true);
+            if phase != "read" {
+                assert_eq!(versions[1]["current"], false);
+                assert!(
+                    versions[1]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("90 words")
+                );
+            }
+            if phase == "guarded" {
+                let other: Value = serde_json::from_str(
+                    &tools
+                        .call("recall_memory", json!({"query":"90 hashtags"}))
+                        .await?,
+                )?;
+                let g = &other["memories"][0];
+                assert_ne!(f["source_chat_id"], g["source_chat_id"]);
+                assert!(g["content"].as_str().unwrap().contains("90 hashtags"));
+            }
+            Ok(())
+        }
+        _ => anyhow::bail!("unknown task phase"),
+    }
+}
+
+#[test]
+#[ignore = "requires a healthy local llama.cpp server and model"]
+fn task_limit_survives_restarts() -> Result<()> {
+    run_fixture("task")
+}
+
 #[tokio::test]
 #[ignore = "child of the explicit restart benchmark"]
 async fn verified_retention_child() -> Result<()> {
@@ -211,15 +282,16 @@ async fn verified_retention_child() -> Result<()> {
     let case = match env::var("PLUTO_VERIFIED_CASE")?.as_str() {
         "retention" => &RETENTION,
         "deadline" => &DEADLINE,
+        "task" => return task_phase(d, &env::var("PLUTO_VERIFIED_PHASE")?).await,
         _ => anyhow::bail!("unknown fixture"),
     };
     match env::var("PLUTO_VERIFIED_PHASE")?.as_str() {
-        "write" => write(d, case, case.first, false).await,
+        "write" => write(d, case.first, false).await,
         "read" => read(d, case, false).await,
-        "correct" => write(d, case, case.correction, true).await,
+        "correct" => write(d, case.correction, true).await,
         "again" => read(d, case, true).await,
-        "mismatch" => write(d, case, case.wrong_prior, true).await,
-        "other" => write(d, case, OTHER, false).await,
+        "mismatch" => write(d, case.wrong_prior, true).await,
+        "other" => write(d, OTHER, false).await,
         "guarded" => read(d, case, true).await,
         _ => anyhow::bail!("unknown phase"),
     }
@@ -243,6 +315,9 @@ fn run_fixture(case: &str) -> Result<()> {
     for phase in [
         "write", "read", "correct", "again", "mismatch", "other", "guarded",
     ] {
+        if case == "task" && phase == "mismatch" {
+            continue;
+        }
         let out = Command::new(env::current_exe()?)
             .args([
                 "--exact",

@@ -422,7 +422,8 @@ name = "vm-fixture"
                     "selection": {"skills": picker["skills"], "mcp": picker["tools"]},
                 }, (True, "exact", False), updates)
                 assert {"kind": "skill", "name": "vm-smoke-skill"} in updates, updates
-                assert {"kind": "usage", "tokens": {"input": 47, "output": 11}} in updates, updates
+                assert {"kind": "usage", "tokens": {"input": 47, "output": 11},
+                        "model": "updated-vm-fixture", "provider": "open_ai_compatible"} in updates, updates
                 assert any(update["kind"] == "tool" for update in updates), updates
                 results = [update["result"] for update in updates if update["kind"] == "tool_result"]
                 assert any(result["loaded_skill"] and result["activity"]["name"] == "vm-smoke-skill" for result in results)

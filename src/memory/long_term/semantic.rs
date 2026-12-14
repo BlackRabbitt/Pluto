@@ -21,7 +21,7 @@ impl LtmStore {
             "SELECT s.source_ref,s.content,f.content,f.evidence_json FROM ltm_attributed_facts f
            JOIN ltm_sources s ON s.source_ref=f.source_ref
            WHERE f.clock_depth=0 AND f.status='active' AND s.role='user'
-           AND f.clock_key NOT LIKE 'verified-setting-%'
+           AND f.clock_key NOT LIKE 'verified-setting-%' AND f.clock_key NOT LIKE 'task-limit-%'
            AND ((s.chat_id=?1 AND s.message_seq<?2) OR (s.chat_id<>?1 AND s.timestamp_ms<?3))
            ORDER BY s.timestamp_ms DESC,s.message_seq DESC,f.fact_id DESC LIMIT 48",
         )?;
